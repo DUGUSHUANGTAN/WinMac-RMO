@@ -13,19 +13,27 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 # WINMAC_METAL_DLL still wins.
 case "${WINMAC_FSR4:-0}" in
     1|412)
+        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
         if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+            fsr_so="$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+            fsr_validation="$REPO/target/metal-fsr4/validated-modes"
+            fsr_mode="${WINMAC_FSR4_MODE:-lite}"
             if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
                                       [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
-            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+            elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ] && [ -d "$WINMAC_FSR4_ROOT/build" ] &&
+                 [ -s "$fsr_validation" ] && ! [ "$fsr_dll" -nt "$fsr_validation" ] &&
+                 ! [ "$fsr_so" -nt "$fsr_validation" ] &&
+                 { IFS= read -r validated_root && [ "$validated_root" = "$WINMAC_FSR4_ROOT" ] &&
+                   grep -Fxq -- "$fsr_mode"; } < "$fsr_validation"; then
                 BRIDGE_DIR=metal-fsr4
             else
-                echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                echo "repro-native: FSR 4 mode $fsr_mode is not validated for this installation (run sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
+            [ "${BRIDGE_DIR:-}" = metal-fsr4 ] || export WINMAC_FSR4=0
         fi
-        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
         ;;
 esac
 BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh

@@ -119,21 +119,15 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
-    /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
-    func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+    func upscalerDefault(fsrModes: Set<String>) -> String {
+        fsrModes.contains("lite") ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
-    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool) -> String {
-        !fsrInstalled && value.hasPrefix("fsr4-") ? label + " (not installed)" : label
-    }
-
-    func upscalerHint(fsrInstalled: Bool) -> String {
-        if fsrInstalled { return upscaler.hint }
-        let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
-            + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
+    func upscalerHint(fsrModes: Set<String>) -> String {
+        if let mode = fsrMode, !fsrModes.contains(mode) {
+            return "MetalFX temporal upscales until this FSR 4 mode passes validation. Run Install or Reinstall on System → FSR 4 upscaler."
+        }
+        return upscaler.hint
     }
 
     /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
@@ -259,20 +253,31 @@ struct Settings: Codable {
     static let fsrRuntime = URL(fileURLWithPath: NSHomeDirectory())
         .appendingPathComponent("Library/Application Support/fsr4-native-macos")
 
-    /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
-    static func fsrInstalled(root: URL, runtime: URL = fsrRuntime) -> Bool {
+    /// Only modes checked for this runtime and bridge may be offered in the launcher.
+    static func fsrModes(root: URL, runtime: URL = fsrRuntime) -> Set<String> {
         let fm = FileManager.default
-        // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
-        let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
-        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        if let built = modified(dll) {
-            for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
-                if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
-            }
+        let bridge = root.appendingPathComponent("target/metal-fsr4")
+        let dll = bridge.appendingPathComponent("x86_64-windows/winmac_metal.dll")
+        let so = bridge.appendingPathComponent("x86_64-unix/winmac_metal.so")
+        let validation = bridge.appendingPathComponent("validated-modes")
+        func modified(_ url: URL, nonempty: Bool = false) -> Date? {
+            guard let attributes = try? fm.attributesOfItem(atPath: url.path),
+                  !nonempty || ((attributes[.size] as? NSNumber)?.int64Value ?? 0) > 0 else { return nil }
+            return attributes[.modificationDate] as? Date
         }
-        return fm.fileExists(atPath: dll.path)
-            && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
-            && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: runtime.appendingPathComponent("build").path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let built = modified(dll, nonempty: true), let unixBuilt = modified(so, nonempty: true),
+              let checked = modified(validation), checked >= built, checked >= unixBuilt,
+              let text = try? String(contentsOf: validation, encoding: .utf8) else { return [] }
+        for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
+            if let changed = modified(root.appendingPathComponent(source)), changed > built { return [] }
+        }
+        let lines = text.components(separatedBy: "\n")
+        guard lines.first == runtime.path else { return [] }
+        let known = ["lite"] + upscaler.choices.map(\.0).filter { $0.hasPrefix("fsr4-") }.map { String($0.dropFirst(5)) }
+        return Set(known).intersection(lines.dropFirst())
     }
 
     /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.

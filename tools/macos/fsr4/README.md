@@ -32,10 +32,18 @@ Rosetta and a finished `./setup.sh`. It
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
-3. runs `smoke.sh` for each mode on this Mac's GPU;
-4. builds the bridge with the adapter into `target/metal-fsr4`
+3. runs `smoke.sh` for each mode on this Mac's GPU and saves its output to
+   `target/fsr4-smoke-<mode>.log`;
+4. if any mode passes, builds the bridge with the adapter into `target/metal-fsr4`
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
+
+The installer reports ready when all five modes pass and the bridge builds.
+A partial install makes only passing modes available. If none pass or the
+bridge build fails, the installer exits with an error. Re-running it clears
+the old validation result before checking again and keeps the models and
+caches. Older installations without a validation result, and bridges rebuilt
+since validation, need one run of the installer before automatic selection.
 
 Keep the runtime folder where it is: the graphs name it by its full path, and
 the bridge reads its `src` and `build` at run time. No installer of the port
@@ -48,15 +56,15 @@ WINMAC_FSR4=1 tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 `repro-native.sh` picks `target/metal-fsr4` when `WINMAC_FSR4` is `1` or `412`
-and that bridge is built. Frame generation keeps its usual setting: it takes
+and the requested mode passed validation for that bridge and runtime folder. Frame generation keeps its usual setting: it takes
 the same depth and motion as before and FSR 4's picture, and has been played
 that way on a 24 GB M5 Pro. Without
 the bridge it says so and MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 
-WinMac.app asks for FSR 4 Lite by default, so it is used as soon as it is
-installed; **Graphics → Upscaler** lists the modes below and the MetalFX
-choices.
+WinMac.app defaults to FSR 4 Lite when Lite passes validation and to MetalFX
+temporal otherwise. Choose another validated mode or a MetalFX option under
+**Graphics → Upscaler**.
 
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set

@@ -196,6 +196,7 @@ struct Launcher: View {
 
     func options(_ list: [Option]) -> some View {
         let active = Set(s.settings.active.map(\.id))
+        let fsrModes = list.contains { $0.id == upscaler.id } ? s.fsrModes : []
         return Panel {
             ForEach(list) { opt in
                 if opt.id != list.first?.id { Divider() }
@@ -203,7 +204,7 @@ struct Launcher: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrModes: fsrModes) : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -215,12 +216,13 @@ struct Launcher: View {
                             }
                         }
                     )) {
-                        let fsr = opt.id != upscaler.id || s.fsrInstalled
-                        Text(fsr ? opt.defaultLabel : s.settings.upscalerDefault(fsrInstalled: false)).tag(nil as String?)
+                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrModes: fsrModes) : opt.defaultLabel)
+                            .tag(nil as String?)
                         ForEach(opt.choices, id: \.0) { value, label in
-                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr)).tag(Optional(value))
-                                .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
-                                          || (!fsr && value.hasPrefix("fsr4-")))
+                            let unavailable = opt.id == upscaler.id && value.hasPrefix("fsr4-")
+                                && !fsrModes.contains(String(value.dropFirst(5)))
+                            Text(unavailable ? label + " (unvalidated)" : label).tag(Optional(value))
+                                .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value)) || unavailable)
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)

@@ -58,7 +58,8 @@ struct SetupGuide: View {
 
     /// The optional FSR 4 upscaler: offered once WinMac itself is set up, and skippable.
     @ViewBuilder var fsr: some View {
-        let installed = s.fsrInstalled
+        let modes = s.fsrModes
+        let installed = !modes.isEmpty
         let recent = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
         Panel {
             HStack {
@@ -68,8 +69,12 @@ struct SetupGuide: View {
                 if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running) }
                 else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
-            if installed {
+            if modes.count == upscaler.choices.filter({ $0.0.hasPrefix("fsr4-") }).count + 1 {
                 row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another.", true)
+            } else if installed {
+                let fallback = modes.contains("lite") ? "FSR 4 Lite" : "MetalFX temporal"
+                Text("\(modes.count) FSR 4 modes passed validation. The default is \(fallback). Choose a validated mode under Graphics → Upscaler.")
+                    .foregroundStyle(.secondary)
             } else if !recent {
                 Text("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.").foregroundStyle(.secondary)
             } else if s.settingUp {

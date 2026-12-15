@@ -14,16 +14,28 @@ repo=$(cd "$here/../../.." && pwd)
 root="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
 url=https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/crossover-v3.2/fsr4-mac-v3.2-crossover.zip
 sha=fe224feb7a7a716ff54ff728292a48991d2c0f9edca345e0f89acd07468d44a3
-cc="${WINDOWS_CC:-$(brew --prefix 2>/dev/null)/bin/x86_64-w64-mingw32-gcc}"
+if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
+case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
 
+bridge="$repo/target/metal-fsr4"
+lock="$repo/target/.fsr4-install"
+mkdir -p "$repo/target"
+if ! mkdir "$lock"; then
+    echo "fsr4: cannot acquire the install lock ($lock)" >&2
+    exit 1
+fi
+tmp=
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; rm -f "$lock/validated-modes"; rmdir "$lock"' EXIT
+trap 'exit 1' HUP INT TERM
+# An interrupted or failed revalidation must never leave an old result active.
+rm -f "$bridge/validated-modes"
+
+cc="${WINDOWS_CC:-$(brew --prefix 2>/dev/null)/bin/x86_64-w64-mingw32-gcc}"
 xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
 [ -x "$cc" ] || { echo "fsr4: no Windows compiler at $cc: run ./setup.sh first (or set WINDOWS_CC)" >&2; exit 1; }
-if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
 if [ ! -d "$root/src" ]; then
-    case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
     echo "fsr4: downloading the port's v3.2 release (30 MB)"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
@@ -57,12 +69,30 @@ python3 -I -B tools/gen_fsr411_native.py --tier 1080 --preset normal --profile l
     --outdir "$root/build/fsr411_native_1080_lossy" >/dev/null
 
 cd "$repo"
+set --
 for mode in lite lite-pixfix full full-exact full-lossy; do
-    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    log="target/fsr4-smoke-$mode.log"
+    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >"$log" 2>&1; then
+        set -- "$@" "$mode"
         echo "fsr4: $mode runs on this GPU"
     else
-        echo "fsr4: $mode failed its check (target/fsr4-smoke.log); MetalFX temporal upscales if it is chosen" >&2
+        echo "fsr4: $mode failed its check ($log); MetalFX temporal upscales if it is chosen" >&2
     fi
 done
-WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
-echo "fsr4: ready. WinMac.app uses it by default; on the command line put WINMAC_FSR4=1 in front of a launcher."
+if [ "$#" -eq 0 ]; then
+    echo "fsr4: no modes passed validation; MetalFX temporal upscales" >&2
+    exit 1
+fi
+WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$bridge" "$cc"
+if [ ! -s "$bridge/x86_64-unix/winmac_metal.so" ] || [ ! -s "$bridge/x86_64-windows/winmac_metal.dll" ]; then
+    echo "fsr4: the bridge build did not produce both bridge files" >&2
+    exit 1
+fi
+# Bind the results to this runtime folder and publish atomically after the bridge build.
+printf '%s\n' "$root" "$@" > "$lock/validated-modes"
+mv "$lock/validated-modes" "$bridge/validated-modes"
+if [ "$#" -eq 5 ]; then
+    echo "fsr4: ready. WinMac.app uses it by default; on the command line put WINMAC_FSR4=1 in front of a launcher."
+else
+    echo "fsr4: $# of 5 modes passed validation. Only those modes are available."
+fi
