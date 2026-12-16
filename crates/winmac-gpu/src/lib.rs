@@ -112,6 +112,7 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+pub mod dualsense;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -131,6 +132,8 @@ mod native_write_dests;
 pub(crate) mod metal;
 #[cfg(windows)]
 pub use metal::use_cache as use_metal_cache;
+#[cfg(any(windows, test))]
+mod metal_pass_samples;
 // Native builds still exercise mip handles and their layouts, without the Wine bridge.
 #[cfg(not(windows))]
 mod metal {
@@ -207,6 +210,10 @@ pub fn shader_warmup_key() -> &'static [u8; 32] {
 /// translation (`WINMAC_SHADER_REPLACE`).
 #[cfg(any(windows, test))]
 mod shader_replace;
+/// Screen effects left out at the switches' request (VODKA's screen-effect rows).
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod postfx;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]

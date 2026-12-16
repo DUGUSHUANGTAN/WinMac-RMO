@@ -11,7 +11,7 @@ cp "$src/repro-native.sh" tools/macos/
 export WINMAC_FSR4_ROOT="$tmp/mock runtime"
 export WINDOWS_CC="$tmp/bin/unused-compiler"
 export HOME="$tmp/home"
-unset BASH_ENV ENV BRIDGE_DIR WINMAC_METAL_DLL WINEDLLPATH WINMAC_FSR4 WINMAC_FSR4_MODE
+unset BASH_ENV ENV BRIDGE_DIR WINMAC_METAL_DLL WINEDLLPATH WINMAC_FSR4 WINMAC_FSR4_MODE WINMAC_FSR4_PORT WINMAC_APPLE78
 for cmd in sh bash dirname mkdir mktemp rm mv tr grep rmdir; do
     ln -s "$(command -v "$cmd")" "bin/$cmd"
 done
@@ -21,6 +21,8 @@ printf '#!/bin/sh\n[ "$*" = "-f metal" ]\n' > bin/xcrun
 printf '#!/bin/sh\nexit 1\n' > bin/pgrep
 printf '#!/bin/sh\nexit 0\n' > bin/python3
 /bin/chmod +x bin/{unused-compiler,xcrun,pgrep,python3}
+
+printf '%s\n' '[ "$1" = --check ] && [ "$2" = "$WINMAC_FSR4_ROOT" ]' > tools/macos/fsr4/build.sh
 
 /bin/cat > tools/macos/fsr4/smoke.sh <<'SMOKE'
 set -eu
@@ -38,6 +40,11 @@ echo mock > "$1/x86_64-windows/winmac_metal.dll"
 echo mock > "$1/x86_64-unix/winmac_metal.so"
 BRIDGE
 /bin/cat > tools/macos/play-main-mac.sh <<'PLAY'
+case "$WINMAC_FSR4" in
+    1) [ "${WINEDLLPATH%%:*}" != "$PWD/target/metal" ] || exit 1 ;;
+    0) [ "${WINEDLLPATH%%:*}" != "$PWD/target/metal-fsr4" ] || exit 1 ;;
+    *) exit 1 ;;
+esac
 printf '%s\n' "${WINEDLLPATH%%:*}"
 PLAY
 
@@ -73,6 +80,16 @@ mkdir -p "$tmp/other runtime/build"
 [ "$(BRIDGE_DIR=custom launch "")" = "$tmp/target/custom" ] || fail "explicit bridge override was ignored"
 echo "PASS runtime binding, stale validation and explicit bridge override"
 
+# The runtime note alone identifies where the model files live, including on older installations.
+mv "$validation" saved-validation
+[ "$(WINMAC_FSR4_ROOT= launch "")" = "$tmp/target/metal" ] || fail "legacy installation selected without validation"
+printf '%s\n' "$WINMAC_FSR4_ROOT" lite damaged > "$validation"
+[ "$(launch "")" = "$tmp/target/metal" ] || fail "a damaged record enabled a mode"
+[ "$(BRIDGE_DIR=metal-fsr4 launch "")" = "$tmp/target/metal" ] || fail "the standard FSR 4 bridge bypassed validation"
+[ "$(BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1 launch "")" = "$tmp/target/metal-speaker-trial" ] ||
+    fail "fallback lost the wired speaker bridge"
+echo "PASS legacy and damaged records, and speaker bridge fallback"
+
 install "lite full-exact" || fail "partial install failed"
 ! grep -q '^fsr4: ready\.' install.log || fail "partial install reported full readiness"
 [ "$(launch "")" = "$tmp/target/metal-fsr4" ] || fail "validated Lite did not remain the default"
@@ -97,3 +114,21 @@ if install ""; then fail "all-failed revalidation returned 0"; fi
 [ "$(launch "")" = "$tmp/target/metal" ] || fail "legacy bridge without validation was picked"
 check_logs
 echo "PASS failed revalidation and legacy fallback"
+
+mkdir -p "$WINMAC_FSR4_ROOT/tools/fsr412" "$WINMAC_FSR4_ROOT/src/fsr41x"
+: > "$WINMAC_FSR4_ROOT/tools/fsr412/rg_heads_weights.py"
+: > "$WINMAC_FSR4_ROOT/src/fsr41x/fsr41x_reduced_grid.h"
+all="$all lite-rg full-rg"
+install "$all" || fail "seven-mode install failed"
+grep -q '^fsr4: ready\.' install.log || fail "seven-mode install did not report ready"
+check_logs
+[ "$(WINMAC_FSR4_ROOT= launch full-rg)" = "$tmp/target/metal-fsr4" ] || fail "recorded runtime or reduced-grid mode was ignored"
+echo "PASS seven-mode installation and runtime note"
+
+mv target/metal-fsr4 shared-bridge
+/bin/ln -s "$tmp/shared-bridge" target/metal-fsr4
+install "lite" || fail "revalidation of linked bridge failed"
+test -L target/metal-fsr4 || fail "revalidation replaced the linked bridge directory"
+[ "$(launch "")" = "$tmp/target/metal-fsr4" ] || fail "validated linked bridge was ignored"
+[ "$(launch full-rg)" = "$tmp/target/metal" ] || fail "linked bridge kept a stale mode"
+echo "PASS linked bridge revalidation"

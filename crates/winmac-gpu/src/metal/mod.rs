@@ -697,6 +697,16 @@ impl Metal {
         }
     }
 
+    pub(crate) fn pad_audio(&self, block: &mut crate::dualsense::PadAudio) {
+        // SAFETY: entry 25 op 8 or 11 consumes the entire value-only block synchronously.
+        unsafe { self.bridge.call(Call::DualSense, block) };
+    }
+
+    pub(crate) fn dualsense(&self, sample: &mut crate::dualsense::Sample) -> bool {
+        // SAFETY: entry 25 takes one value-only wm_dualsense, valid until it returns.
+        unsafe { self.bridge.call(Call::DualSense, sample) == 0 }
+    }
+
     /// The mouse look's input since the last call (`bridge::PollMouseArgs`); `None` until the window's monitor
     /// is in.
     pub(crate) fn poll_mouse(&self) -> Option<bridge::PollMouseArgs> {
@@ -887,6 +897,7 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 "metal frame summary"
             );
+            crate::mask_count::log(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.

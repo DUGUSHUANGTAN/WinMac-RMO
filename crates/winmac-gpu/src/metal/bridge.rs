@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 32;
+pub(crate) const ABI: u64 = 33;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +51,7 @@ pub(crate) enum Call {
     Structure = 22,
     PollMouse = 23,
     FlushArchive = 24,
+    DualSense = 25,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
@@ -130,7 +131,7 @@ pub(crate) struct PanelArgs {
 /// whether the pools are counted too. Out: what the device has allocated,
 /// the working set macOS recommends, the bytes of empty heaps given back
 /// since the start and, with `detail`, each pool's size and use (texture,
-/// render-target and buffer heaps).
+/// render-target and buffer heaps) and the residency set's allocated size.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct MemoryArgs {
@@ -145,6 +146,7 @@ pub(crate) struct MemoryArgs {
     pub(crate) rt_used: u64,
     pub(crate) buf: u64,
     pub(crate) buf_used: u64,
+    pub(crate) resident: u64,
 }
 
 /// `placed`'s: the title's alias pool as a placement heap

@@ -330,6 +330,8 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -863,6 +865,9 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1190,7 +1195,7 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -1202,6 +1207,10 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The screen effects [`with_postfx_strips`] leaves out, in the console code before
+    // anything reads it: every form and retry starts from this program (as VODKA's
+    // `translate_for_host`). Nothing changes unless a strip is asked.
+    postfx::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1644,6 +1653,12 @@ fn emit_form_with(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
+            native_metal: options.host_wave32 && {
+                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *METAL.get_or_init(|| {
+                    std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
+                })
+            },
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
@@ -1656,6 +1671,7 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            native_f16_rne: options.native_f16_rne,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch: options.bvh_branch,

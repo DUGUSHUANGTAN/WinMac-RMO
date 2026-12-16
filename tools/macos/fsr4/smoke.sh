@@ -4,7 +4,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
+# The folder install.sh built the bridge against, where it noted one.
+noted=$(cat "$here/../../../target/metal-fsr4/fsr4-root" 2>/dev/null || true)
+export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
 export WINMAC_FSR4="${WINMAC_FSR4:-1}"
 export WINMAC_FSR4_MODE="${WINMAC_FSR4_MODE:-lite}"
 sh "$here/build.sh" "$WINMAC_FSR4_ROOT" "$tmp/adapter.o"

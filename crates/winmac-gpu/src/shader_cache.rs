@@ -423,6 +423,14 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if options.native_f16_rne {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16 rne v1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`WINMAC_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -704,7 +712,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         early_depth: crate::mac_switches::early_depth(under_wine()),
         atomic_lock_helpers: lock_writers[0],
         atomic_lock_keys: lock_writers[1],
-        lds_order: crate::mac_switches::lds_order(),
+        lds_order: false,
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
         // Per program (`host_shader_with`, `WINMAC_CONSERVATIVE_HIZ`).
@@ -713,6 +721,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        native_f16_rne: crate::metal::on() && crate::mac_switches::native_f16_rne(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -730,7 +739,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         // (`crate::pipeline::builder`).
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
-        halves_order: crate::mac_switches::halves_order(),
+        halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
@@ -781,6 +790,9 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // The order switches, per program when they list hashes (mac).
+    options.lds_order = crate::mac_switches::lds_order_for(container);
+    options.halves_order = crate::mac_switches::halves_order_for(container);
     // The depth pyramid build's taps as minimum gathers (`WINMAC_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {
@@ -795,8 +807,13 @@ pub(crate) fn host_shader_with(
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
-    let translate =
-        |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    // The screen effects left out at the switches' request (`crate::postfx`): only a program
+    // they change is translated without them, under a key of its own (below).
+    let strips = crate::postfx::strips(container);
+    let translate = |c: &[u8]| {
+        winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options))
+            .map_err(|e| e.to_string())
+    };
     // Diagnostic (`WINMAC_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves
     // were handled.
@@ -819,6 +836,19 @@ pub(crate) fn host_shader_with(
         *h.finalize().as_bytes()
     });
     let build = replaced.as_ref().unwrap_or(build);
+    // A program with screen effects left out: its own key over that one; none, the key is as before.
+    let stripped = strips.any().then(|| crate::postfx::key(build, strips));
+    if stripped.is_some() {
+        tracing::info!(
+            hash = %&blake3::hash(container).to_hex()[..16],
+            depth_of_field = !strips.dof,
+            vignette = !strips.vignette,
+            dark_edges = !strips.gradient,
+            heat_haze = !strips.heat_haze,
+            "screen effects left out of this program"
+        );
+    }
+    let build = stripped.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
@@ -1457,6 +1487,16 @@ mod tests {
         let wide = winmac_shader::emit::Options { wide_loads: true, ..off };
         assert_ne!(translation_build(wide), translation_build(winmac_shader::emit::Options { f16_host: true, ..wide }));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    #[test]
+    fn native_half_has_its_own_translation_key() {
+        use winmac_shader::emit::Options;
+        let off = Options::default();
+        let native = Options { native_f16_rne: true, ..off };
+        let legacy = Options { f16_host: true, ..off };
+        assert_ne!(translation_build(native), translation_build(off));
+        assert_ne!(translation_build(native), translation_build(legacy));
     }
 
     /// Typed accesses adding their view's gap (`Options::typed_gap`) change

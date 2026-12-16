@@ -31,15 +31,24 @@ if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 |
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
   case "${RAYS:-$rays_default}" in
-    0) ;;
-    compute) . "$(dirname "$0")/rays-compute.sh" ;;
+    0)
+      lighting="stand-in (RAYS=0)"
+      if [ -z "${RAYS:-}" ]; then
+        lighting="stand-in (default). Use RAYS=1 for bundled hardware rays."
+      fi ;;
+    compute)
+      . "$(dirname "$0")/rays-compute.sh"
+      lighting="compute (RAYS=compute)" ;;
     *)
       . "$(dirname "$0")/rays.sh"
       if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
         echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
         exit 1
-      fi ;;
+      fi
+      lighting="hardware"
+      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
   esac
+  echo "play-main-mac.sh: selected lighting: $lighting" >&2
 fi
 d WINMAC_PATCH_MASKED all;        d WINMAC_FAULT_TRACKING 1
 d WINMAC_HALVES_LOCAL 1;          d WINMAC_HALVES_SHARED_LDS 1
@@ -109,6 +118,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # rate and GPU time were the same with and without them (27.9 fps, 35.1 ms). 0 turns each off.
   d WINMAC_AUDIO_PRIORITY 1
   d WINMAC_PROCESS_PRIORITY 1
+  # The title's Sleep without Wine's yield: with every core busy the yield held the mixer's pacing thread back for
+  # 10 ms at a time and the sound stuttered (docs/tuning.md). 0 gives Wine's own Sleep back.
+  d WINMAC_SLEEP_DIRECT 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
   d WINMAC_BIND_REUSE 1
@@ -148,12 +160,16 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Entries of buffer views (constant, table and placed) are kept by record on each recording thread while no wrap
   # moves, in place of being made again for every use. 0 turns it off.
   d WINMAC_METAL_BUFFER_CACHE 1
-  # Distant trees and buildings no longer pop in and out: the meshlet cull 4fb41636's indirect dispatch read a stale group
-  # count when the passes that fill it were in the same command buffer, so the command buffer is committed in front of it
-  # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut], empty turns it off). ":cut" commits without waiting for the GPU (waiting
-  # cost three quarters of the frame rate). And the depth pyramid build 2dc60219 reads its 3x3 taps as minimum gathers
-  # of 2x2 texels, so an occluder no longer hides objects behind thin gaps (WINMAC_CONSERVATIVE_HIZ, 0 turns it off).
-  d WINMAC_DRAIN_BEFORE 4fb41636:cut
+  # Commit before meshlet culling reads the indirect group count. Waiting as well can
+  # stop distant scenery blinking on M3 Max, but costs frame time on M5 Pro.
+  # An explicit WINMAC_DRAIN_BEFORE (including empty) takes precedence.
+  if [ "${WINMAC_WAIT_FOR_CULL:-0}" = 1 ]; then
+    d WINMAC_DRAIN_BEFORE 4fb41636
+  else
+    d WINMAC_DRAIN_BEFORE 4fb41636:cut
+  fi
+  # The depth pyramid build 2dc60219 reads its 3x3 taps as minimum gathers of
+  # 2x2 texels, so an occluder no longer hides objects behind thin gaps.
   d WINMAC_CONSERVATIVE_HIZ 1
   # New allocations go on a pending list instead of waiting on the residency lock a commit holds, and commits run on a
   # background thread (city: 13.7 / 12.1 -> 15.0 fps mean, lock waits from ~500 ms in 5 s to 0). 0 turns them off.
@@ -208,6 +224,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
   d WINMAC_METALFX_FG 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads
   # (recording threads stood 7 ms of a 49 ms frame on it; 2 to 4 ms shorter frames at like load). 0 turns it off.
@@ -222,9 +240,20 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_TARGET_EVICT 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_CLEAN_EXPLICIT="${WINMAC_METALFX_FG_CLEAN:+1}"
   d WINMAC_METALFX_FG_CLEAN 1
   d WINMAC_METALFX_FG_PRESERVE 1
   d WINMAC_METALFX_FG_GUARD 1
+  # The frame generation set measured on a 24 GB M5 Pro (16 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced;
+  # 27.5 fps rendered, three live switches of frame generation, no GPU error and no one-second stall). Spacing aims the
+  # real frame at half the smoothed render interval from actual presentation times (it acts from 46 ms a frame). Project
+  # makes the in-between frame from motion and keeps the HUD: the bridge takes it on Apple family 10 GPUs only and
+  # uses MetalFX interpolation elsewhere. Edge repairs depth and motion boundaries while projection falls back to
+  # MetalFX in fast motion (it needs the guard above). 0 turns each off.
+  d WINMAC_METALFX_FG_SPACING 1
+  d WINMAC_METALFX_FG_PROJECT 1
+  d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
   # calls into Wine (guard-lock waits 43.4 -> 10.7 ms a frame, 20.6 -> 22.0 fps). It changes every path that protects
   # title memory: a stale texture, a freeze or a crash in a write would be this, 0 to rule out.
