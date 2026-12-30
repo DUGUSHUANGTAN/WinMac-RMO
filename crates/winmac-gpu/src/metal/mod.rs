@@ -7,33 +7,79 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
+// `WINMAC_MTL4_ALIAS_BEFORE`: alias barriers before two programs only.
+mod alias_before;
 pub(crate) mod bridge;
+#[cfg(windows)]
+pub(crate) mod direct;
 pub(crate) mod format;
+#[cfg(any(windows, test))]
+mod freeze;
+#[cfg(windows)]
 pub(crate) mod governor;
+#[cfg(windows)]
 pub(crate) mod memory;
 pub(crate) mod mipcard;
+#[cfg(windows)]
 pub(crate) mod pages;
+#[cfg(windows)]
 pub(crate) mod poolheap;
+#[cfg(windows)]
 pub(crate) mod queue;
 // `WINMAC_METAL_RT`: Metal acceleration structures beside the console's.
+#[cfg(windows)]
 pub(crate) mod rt;
+#[cfg(windows)]
 pub(crate) mod stream;
+#[cfg(windows)]
 pub(crate) mod texture;
-#[cfg(test)]
+// `WINMAC_METAL_SMALL_ATOMICS`: R8Uint and R16Uint textures programs write, kept as R32Uint.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod wide_small;
+// `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
+#[cfg(windows)]
+pub(crate) mod wire_overlay;
+#[cfg(all(test, windows, winmac_dxc_metal))]
+mod frame_cost;
+// `WINMAC_HAIR_BLUR`: less of the title's blur over hair.
+pub(crate) mod hair_blur;
+// `WINMAC_RAIN_LAYER`: falling rain goes over the picture after the upscale.
+#[cfg(windows)]
+pub(crate) mod rain_layer;
+// `WINMAC_CHARACTER_GRAPH`: the buffers of the characters' network in two jobs.
+#[cfg(windows)]
+pub(crate) mod character_graph;
+#[cfg(all(test, windows))]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicU64;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::Instant;
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
-#[cfg(all(test, winmac_dxc_metal))]
+#[cfg(all(test, windows, winmac_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PanelArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
-    WaitArgs, ResidentArgs, WrapArgs,
+    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, ReleaseBatchArgs, VmDetachArgs, VmRemapArgs,
 };
-pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
+#[cfg(windows)]
+use bridge::{
+    DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
+};
+#[cfg(windows)]
+pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
+pub(crate) use bridge::{DepthArgs, VertexInput, blend_word};
+#[cfg(windows)]
 pub(crate) use stream::{Handle, Stream};
+#[cfg(target_os = "macos")]
+pub(crate) type Handle = u64;
+#[cfg(target_os = "macos")]
+pub(crate) type GeometrySizes = [u64; 3];
 
 thread_local! {
     /// Within [`only_cached`]: pipelines take their programs from the IR
@@ -84,7 +130,17 @@ pub(crate) fn on() -> bool {
 /// The Metal device behind the bridge.
 pub(crate) struct Metal {
     bridge: Bridge,
+    native_lod_bias: bool,
+    #[cfg(windows)]
     presenting: Mutex<Presenting>,
+}
+
+impl Metal {
+    /// Whether the bridge applies `MTLSamplerDescriptor.lodBias` natively and clears
+    /// `IRCompatibilityFlagSamplerLODBias` (bit 3) so `Entry.metadata` must be 0.
+    pub(crate) fn native_lod_bias(&self) -> bool {
+        self.native_lod_bias
+    }
 }
 
 static METAL: OnceLock<Option<Metal>> = OnceLock::new();
@@ -92,6 +148,21 @@ static METAL: OnceLock<Option<Metal>> = OnceLock::new();
 /// The Metal backend if it has been made already (input's mouse look asks without making it).
 pub(crate) fn made() -> Option<&'static Metal> {
     METAL.get()?.as_ref()
+}
+
+/// mac, `WINMAC_METAL_VIEW_POOL=1` (off unless set; not measured on any Apple family yet): the views only heap entries
+/// name are places in Metal's texture view pools (macOS 26 or newer), not an object each
+/// (tools/metal/bridge/view-pool.h). Less processor work and memory where the title goes through many textures.
+#[cfg(windows)]
+pub(crate) fn view_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_VIEW_POOL");
+        if on {
+            tracing::info!("WINMAC_METAL_VIEW_POOL=1: views for shaders are places in texture view pools where macOS has them (26 or newer)");
+        }
+        on
+    })
 }
 
 /// The Metal backend, made on first use; `None` when the bridge or the
@@ -106,6 +177,33 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// What HDR10 output can show on the connected screens (`WINMAC_HDR`,
+/// `crate::hdr`), or `None` without the Metal backend.
+#[cfg(windows)]
+pub(crate) fn hdr_display() -> Option<DisplayArgs> {
+    let mut a = DisplayArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { metal()?.bridge.call(Call::HdrDisplay, &mut a) };
+    Some(a)
+}
+
+/// Gives the bridge what the settings ask of the HDR10 picture. It is kept there, so any thread may.
+#[cfg(windows)]
+pub(crate) fn hdr_tell() {
+    if let Some(m) = metal() {
+        tell_hdr(&m.bridge);
+    }
+}
+
+#[cfg(windows)]
+fn tell_hdr(bridge: &bridge::Bridge) {
+    for (option, value) in crate::hdr::take() {
+        let mut args = DisplayArgs { on: option + 1, max_nits: f64::from(value), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { bridge.call(Call::HdrDisplay, &mut args) };
+    }
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -127,8 +225,60 @@ pub fn use_cache(dir: std::path::PathBuf) {
     let _ = CACHE_DIR.set(dir);
 }
 
+/// Whether the active Metal cache root currently holds at least one persisted
+/// binary archive file (`pipelines-*` or `*.bin`) under a `metal-cache-*`
+/// subdirectory. Used to avoid skipping rebuilds if the user wiped `<cache>/metal`.
+pub(crate) fn has_archive_files() -> bool {
+    let normalize_env = |v: &str| {
+        #[cfg(windows)]
+        {
+            if v.starts_with('/') {
+                std::path::PathBuf::from(format!("Z:{}", v.replace('/', "\\")))
+            } else {
+                std::path::PathBuf::from(v)
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            winmac_core::normalize_host_path(std::path::PathBuf::from(v))
+        }
+    };
+    let root = match std::env::var("WINMAC_METAL_CACHE") {
+        Ok(v) if v.trim() == "0" => return false,
+        Ok(v) if !v.trim().is_empty() => normalize_env(v.trim()),
+        _ => match std::env::var("WINMAC_CACHE_DIR") {
+            Ok(v) if !v.trim().is_empty() => normalize_env(v.trim()),
+            _ => match CACHE_DIR.get() {
+                Some(dir) => dir.clone(),
+                None => return false,
+            },
+        },
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("metal-cache-") {
+            continue;
+        }
+        let Ok(sub) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in sub.filter_map(Result::ok) {
+            let fname = file.file_name();
+            let fname = fname.to_string_lossy();
+            if fname.starts_with("pipelines-") || fname.ends_with(".bin") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `path` as the host sees it, through Wine's `wine_get_unix_file_name`;
 /// `None` outside Wine or for a path with no host file.
+#[cfg(windows)]
 fn unix_path(path: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -153,8 +303,20 @@ fn unix_path(path: &std::path::Path) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn unix_path(path: &std::path::Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
+    let mut flags = 0u64;
+    if std::env::var("WINMAC_METAL_ARCHIVE_WRITE").as_deref() == Ok("0") {
+        flags |= bridge::INIT_ARCHIVE_READONLY;
+    }
+    if crate::pipeline::prebuild_mode() {
+        flags |= bridge::INIT_PREBUILD;
+    }
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
@@ -165,6 +327,8 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        flags,
+        host_flags: 0,
         name: [0; 64],
         err: [0; 128],
         cache: [0; 512],
@@ -179,6 +343,9 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    // Before the window has its layer, which is made for HDR10 or not.
+    #[cfg(windows)]
+    tell_hdr(&bridge);
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;
@@ -193,17 +360,29 @@ fn make() -> Result<Metal, String> {
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
+        host_arch = if init.host_flags & 1 != 0 { "arm64" } else { "x86_64" },
+        rosetta = init.host_flags & 2 != 0,
+        native_lod_bias = init.host_flags & 4 != 0,
         call_ns,
         "Metal device ready through the bridge"
     );
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
+    #[cfg(windows)]
     crate::ambient::announce();
+    #[cfg(windows)]
     crate::ray_skip::announce();
+    #[cfg(windows)]
     crate::alpha_light::announce();
     crate::exposure_rate::announce();
+    #[cfg(windows)]
     crate::texback::announce();
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    Ok(Metal {
+        bridge,
+        native_lod_bias: init.host_flags & 4 != 0,
+        #[cfg(windows)]
+        presenting: Mutex::new(Presenting::default()),
+    })
 }
 
 /// A compute pipeline: its handle and thread-group size.
@@ -247,6 +426,7 @@ pub(crate) struct RenderTargets {
     pub(crate) topology: u64,
 }
 
+#[cfg(windows)]
 /// Memory wrapped as a Metal buffer: its handle and GPU address.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wrapped {
@@ -254,6 +434,7 @@ pub(crate) struct Wrapped {
     pub(crate) gpu: u64,
 }
 
+#[cfg(windows)]
 /// A shared, untracked Metal buffer allocated for backing physical pages.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedBuffer {
@@ -262,6 +443,7 @@ pub(crate) struct SharedBuffer {
     pub(crate) cpu: usize,
 }
 
+#[cfg(windows)]
 /// A texture or sampler: its handle and the resource id heap entries hold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Object {
@@ -269,6 +451,7 @@ pub(crate) struct Object {
     pub(crate) resource_id: u64,
 }
 
+#[cfg(windows)]
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
@@ -301,14 +484,15 @@ impl Metal {
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ..Default::default() };
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
-            handle: a.handle,
-            gpu: a.gpu,
-            cpu: a.cpu as usize,
-        })
+        self.allocate_buffer(len, 0)
+    }
+
+    /// Only expose the GPU handle. The download must write every block
+    /// the following upload reads, including partial edge blocks.
+    pub(crate) fn blit_scratch(&self, bytes: usize) -> Option<Handle> {
+        static SKIP_CLEAR: OnceLock<bool> = OnceLock::new();
+        let skip = *SKIP_CLEAR.get_or_init(|| crate::switch::on("WINMAC_METAL_BLIT_SCRATCH"));
+        self.allocate_buffer(bytes.next_multiple_of(1 << 16), if skip { 3 } else { 0 }).map(|b| b.handle)
     }
 
     /// As [`Metal::new_buffer`], but the buffer is of its own (in no heap)
@@ -316,10 +500,15 @@ impl Metal {
     /// [`Metal::make_resident`]. A page of it nothing writes does not exist
     /// until then (`WINMAC_METAL_ALIAS_LAZY`).
     pub(crate) fn new_buffer_deferred(&self, len: usize) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ok: 2, ..Default::default() };
+        self.allocate_buffer(len, 2)
+    }
+
+    // Call 16 replaces its input mode with the success flag.
+    fn allocate_buffer(&self, len: usize, mode: u64) -> Option<SharedBuffer> {
+        let mut a = NewBufferArgs { len: len as u64, ok: mode, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
+        (a.ok == 1 && a.cpu != 0).then_some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
             cpu: a.cpu as usize,
@@ -344,6 +533,9 @@ impl Metal {
         unsafe { self.bridge.call(Call::Structure, &mut a) };
         (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
+}
+
+impl Metal {
 
     /// After all prebuild workers join, persist the last batch and return
     /// binary archive hits, successful additions, failures and save status.
@@ -354,6 +546,56 @@ impl Metal {
         report
     }
 
+    /// Queries binary archive & compiler statistics (optionally flushing first).
+    pub(crate) fn archive_stats(&self, flush: bool) -> bridge::ArchiveStatsArgs {
+        let mut a = bridge::ArchiveStatsArgs {
+            flush: u64::from(flush),
+            ..Default::default()
+        };
+        // SAFETY: entry 25 reads/writes `ArchiveStatsArgs`.
+        unsafe { self.bridge.call(Call::ArchiveStats, &mut a) };
+        a
+    }
+
+    /// Human-readable summary of Metal compiler & binary archive activity.
+    pub(crate) fn archive_summary(&self) -> String {
+        let s = self.archive_stats(false);
+        format!(
+            "compiler={} enabled={} shards_loaded={} shards_written={} hits={} misses={} failures={}",
+            if s.compiler_mtl4 != 0 { "metal4" } else { "metal3" },
+            s.enabled,
+            s.shards_loaded,
+            s.shards_written,
+            s.hits,
+            s.misses,
+            s.add_failures + s.save_failures + s.rename_failures,
+        )
+    }
+
+    /// Stage-2 Metal IR pre-warming: converts a DXIL container carrying its
+    /// per-stage root signature into the Metal `.ir` disk cache without
+    /// creating a pipeline state object.
+    /// `keep_bounds`: as [`Self::compute_pipeline_with`].
+    pub(crate) fn warm_shader_ir(&self, dxil: &[u8], keep_bounds: bool) -> Result<(), String> {
+        let mut a = PipelineArgs {
+            kind: bridge::WARM_IR_ONLY | if keep_bounds { bridge::KEEP_BOUNDS } else { 0 },
+            dxil: dxil.as_ptr() as u64,
+            len: dxil.len() as u64,
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; `dxil` outlives the call.
+        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        if a.ok != 1 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(())
+    }
+
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
         let mut a = ReleaseArgs { handle };
@@ -361,11 +603,78 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Releases a slice of handles in a single bridge unix call
+    /// (`WINMAC_METAL_RELEASE_BATCH=1`).
+    pub(crate) fn release_batch(&self, handles: &[Handle]) {
+        match handles {
+            [] => {}
+            &[one] => self.release(one),
+            many => {
+                let mut a = ReleaseBatchArgs {
+                    handles: many.as_ptr() as u64,
+                    count: many.len() as u64,
+                };
+                // SAFETY: the entry's struct; `many` outlives the call and the handles are no longer used.
+                unsafe { self.bridge.call(Call::ReleaseBatch, &mut a) };
+            }
+        }
+    }
+
+    /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
+    /// via native `mach_vm_remap` on the Unix side.
+    ///
+    /// # Safety
+    /// Both ranges must be page-aligned and owned by the caller.
+    pub(crate) unsafe fn vm_remap(&self, target: u64, src: u64, size: u64, flags: i32) -> (bool, i32, u64) {
+        let mut a = VmRemapArgs {
+            target,
+            src,
+            size,
+            flags: flags as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; caller upholds alignment and ownership.
+        unsafe { self.bridge.call(Call::VmRemap, &mut a) };
+        (a.ok != 0, a.kr as u32 as i32, a.out_addr)
+    }
+
+    /// Detaches `[target, target + size)` back to fresh zeroed anonymous RW pages
+    /// via native `mmap(MAP_PRIVATE | MAP_FIXED | MAP_ANON)` on the Unix side.
+    ///
+    /// # Safety
+    /// The caller must own `[target, target + size)`.
+    pub(crate) unsafe fn vm_detach(&self, target: u64, size: u64) -> bool {
+        let mut a = VmDetachArgs { target, size, ok: 0 };
+        // SAFETY: the entry's struct; caller owns the mapping.
+        unsafe { self.bridge.call(Call::VmDetach, &mut a) };
+        a.ok != 0
+    }
+
+    /// Queries macOS host memory counters (`hw.memsize`, `kern.memorystatus_level`,
+    /// `vm.compressor_bytes_used`, `vm.swapusage`) via native `sysctlbyname`.
+    pub(crate) fn host_memory(&self) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let mut a = HostMemoryArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
+        (a.ok != 0).then_some((
+            a.total,
+            a.level,
+            (a.has_compressor != 0).then_some(a.compressor),
+            (a.has_swap != 0).then_some(a.swap),
+        ))
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_with(dxil, false)
+    }
+
+    /// [`Self::compute_pipeline`]; with `keep_bounds` its reads past a view's end give 0 also where
+    /// `WINMAC_METAL_BOUNDS` leaves the converter's checks out.
+    pub(crate) fn compute_pipeline_with(&self, dxil: &[u8], keep_bounds: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: cached_kind(),
+            kind: cached_kind() | if keep_bounds { bridge::KEEP_BOUNDS } else { 0 },
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -395,6 +704,20 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
+        self.render_pipeline_with(first, fragment, targets, inputs, false)
+    }
+
+    /// [`Self::render_pipeline`]; with `keep_bounds` the stages' reads past a view's end give 0 also where
+    /// `WINMAC_METAL_BOUNDS=0` would leave the checks out (`WINMAC_METAL_BOUNDS_FOR`, kind flag
+    /// [`bridge::KEEP_BOUNDS`]).
+    pub(crate) fn render_pipeline_with(
+        &self,
+        first: Program<'_>,
+        fragment: Option<&[u8]>,
+        targets: &RenderTargets,
+        inputs: &[VertexInput],
+        keep_bounds: bool,
+    ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
@@ -406,7 +729,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind: kind | cached_kind(),
+            kind: kind | cached_kind() | if keep_bounds { bridge::KEEP_BOUNDS } else { 0 },
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -439,6 +762,53 @@ impl Metal {
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
     }
 
+    /// `WINMAC_WIRE_OVERLAY`: a vertex (or, with `mesh`, a mesh) program (a DXIL container carrying its
+    /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
+    /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
+    #[cfg(windows)]
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        let one = 1; // MTLBlendFactorOne
+        let mut colors = [0; 8];
+        colors[0] = format::mtl::R16_FLOAT;
+        colors[1] = format::mtl::R32_FLOAT;
+        let mut blend = [0; 8];
+        blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        blend[1] = blend_word(true, [one, one, 4], [one, one, 4], 15); // MTLBlendOperationMax
+        let mut a = bridge::GraphicsArgs {
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            first: first.as_ptr() as u64,
+            first_len: first.len() as u64,
+            geometry: 0,
+            geometry_len: 0,
+            fragment: 0,
+            fragment_len: 0,
+            colors,
+            depth: 0,
+            stencil: 0,
+            samples: 1,
+            alpha_to_coverage: 0,
+            topology,
+            blend,
+            inputs: 0,
+            input: [VertexInput::default(); 16],
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; the container outlives the call.
+        unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        if a.ok != 1 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.handle)
+    }
+}
+
+#[cfg(windows)]
+impl Metal {
     /// A depth-stencil state.
     pub(crate) fn depth_state(&self, mut desc: DepthArgs) -> Option<Handle> {
         // SAFETY: the entry's struct.
@@ -498,18 +868,19 @@ impl Metal {
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
     }
 
-    /// A view of a texture (another format, type, levels, slices or
-    /// channel order).
     /// A typed buffer view: `width` texels of Metal pixel format `format`
     /// (`bytes` each) over buffer `buffer` from byte `offset` (16-byte
-    /// aligned).
+    /// aligned). For heap entries alone: its handle is for [`Self::release`] only ([`view_pool_on`]).
     pub(crate) fn buffer_view(&self, buffer: Handle, offset: u64, width: u64, format: u64, bytes: u64) -> Option<Object> {
-        let mut a = bridge::BufferViewArgs { buffer, offset, width, format, bytes_per_texel: bytes, ..Default::default() };
+        let ok = if view_pool_on() { bridge::VIEW_ID_ONLY } else { 0 };
+        let mut a = bridge::BufferViewArgs { buffer, offset, width, format, bytes_per_texel: bytes, ok, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::BufferView, &mut a) };
         (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
 
+    /// A view of a texture (another format, type, levels, slices or
+    /// channel order).
     pub(crate) fn texture_view(&self, mut desc: ViewArgs) -> Option<Object> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
@@ -543,9 +914,62 @@ impl Metal {
     }
 }
 
+#[cfg(any(windows, test))]
+/// Summary of per-frame present intervals in a reporting window.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+struct FrameTimeSummary {
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    over_100ms: u32,
+}
+
+#[cfg(any(windows, test))]
+/// Per-frame interval collector for `WINMAC_METAL_STATS=1`.
+#[derive(Default)]
+struct FrameTimes {
+    samples: Vec<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl FrameTimes {
+    fn push(&mut self, ns: u64) {
+        self.samples.push(ns);
+    }
+
+    fn take_summary(&mut self) -> FrameTimeSummary {
+        let n = self.samples.len();
+        if n == 0 {
+            return FrameTimeSummary::default();
+        }
+        self.samples.sort_unstable();
+        let last = n - 1;
+        let p50_ns = if n % 2 == 1 {
+            self.samples[n / 2] as f64
+        } else {
+            (self.samples[n / 2 - 1] as f64 + self.samples[n / 2] as f64) * 0.5
+        };
+        let summary = FrameTimeSummary {
+            p50_ms: p50_ns / 1e6,
+            p95_ms: self.samples[last * 95 / 100] as f64 / 1e6,
+            p99_ms: self.samples[last * 99 / 100] as f64 / 1e6,
+            max_ms: self.samples[last] as f64 / 1e6,
+            over_100ms: self.samples.iter().filter(|&&ns| ns >= 100_000_000).count() as u32,
+        };
+        self.samples.clear();
+        if self.samples.capacity() > 2048 {
+            self.samples.shrink_to(2048);
+        }
+        summary
+    }
+}
+
+#[cfg(windows)]
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
+    budget: crate::frame_budget::Budget,
     /// The window, once it has a layer.
     window: Option<usize>,
     /// When the next try for a layer may come, after a failed one.
@@ -572,6 +996,8 @@ struct Presenting {
     gpu_seen: u64,
     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
     fast_verify_frames: u64,
+    /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
+    frame_times: FrameTimes,
 }
 
 /// mac, diagnostics: `WINMAC_METAL_HITCH_MS=<n>` (off unless set) writes a
@@ -582,16 +1008,20 @@ struct Presenting {
 /// (`worst_ms`), and with the switch the count of such frames (`hitches`).
 /// The time in the bridge's submit calls, never reset: for a long frame's
 /// line (`WINMAC_METAL_HITCH_MS`) to take the difference of.
+#[cfg(windows)]
 static SUBMIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 /// When the last frame was presented, in nanoseconds since [`epoch`] (0: none yet).
 static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 fn epoch() -> Instant {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
+#[cfg(windows)]
 /// mac, diagnostics: `WINMAC_METAL_HITCH_STACKS=<n>` (off unless set; with
 /// `WINMAC_METAL_HITCH_MS`) has `dump` called while a frame is overdue, at
 /// most `n` times in a run: every thread's stack at the moment the title
@@ -607,35 +1037,22 @@ pub(crate) fn watch_hitches(dump: fn()) {
     }
     let _ = std::thread::Builder::new().name("winmac hitch watch".into()).spawn(move || {
         let (mut dumped, mut seen) = (0u32, 0u64);
-        // A title that stops for good (with `WINMAC_METAL_HITCH_MS` alone):
-        // the stacks once when no frame has come for `FROZEN_S` seconds and
-        // once more `FROZEN_S` later, to tell threads that wait for each
-        // other from ones that are slow; at most `FREEZES` such stops a run.
-        const FROZEN_S: u64 = 5;
-        const FREEZES: u32 = 2;
-        let (mut freezes, mut frozen_at, mut frozen_dumps) = (0u32, 0u64, 0u64);
+        let mut freezes = freeze::FreezeWatch::default();
         loop {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(hitch_look(dumped < most));
             let last = LAST_PRESENT_NS.load(Ordering::Relaxed);
             let usual = FRAME_NS.load(Ordering::Relaxed);
-            if last == 0 || usual == 0 || usual > 83_000_000 {
-                continue;
-            }
             let overdue = (epoch().elapsed().as_nanos() as u64).saturating_sub(last);
-            if frozen_at != last {
-                (frozen_at, frozen_dumps) = (last, 0);
-            }
-            if freezes < FREEZES && frozen_dumps < 2 && overdue >= (frozen_dumps + 1) * FROZEN_S * 1_000_000_000 {
-                frozen_dumps += 1;
-                if frozen_dumps == 2 {
-                    freezes += 1;
-                }
+            if let Some(frozen_dumps) = freezes.due(last, usual, overdue) {
                 eprintln!(
                     "WinMac: no frame for {} s, dump {frozen_dumps} of 2 (WINMAC_METAL_HITCH_MS); every thread's stack follows",
                     overdue / 1_000_000_000
                 );
                 dump();
                 eprintln!("WinMac: frozen, dump {frozen_dumps}: stacks done");
+            }
+            if last == 0 || usual == 0 || usual > 83_000_000 {
+                continue;
             }
             if dumped < most && last != seen && overdue >= limit * 1_000_000 {
                 seen = last;
@@ -648,22 +1065,37 @@ pub(crate) fn watch_hitches(dump: fn()) {
     });
 }
 
+/// Between two looks of the hitch watch: 10 ms while a long frame's stacks may be asked for
+/// (`WINMAC_METAL_HITCH_STACKS`), which must be taken during that frame. A title that stopped for
+/// good is looked for in steps of seconds, so without them four looks a second are enough.
+#[cfg(any(windows, test))]
+fn hitch_look(stacks_left: bool) -> Duration {
+    Duration::from_millis(if stacks_left { 10 } else { 250 })
+}
+
+#[cfg(windows)]
 fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+#[cfg(windows)]
 /// How often the frame line is written.
 const REPORT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 /// Frames between checks that the drawable still has the window's size.
 pub(crate) const REFIT: u64 = 30;
+#[cfg(windows)]
 /// Tries for a layer before presenting stops for the run.
 const TRIES: u32 = 20;
 
+#[cfg(windows)]
 /// Every title frame's time (present to present), for the frame line.
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(windows)]
 impl Metal {
     /// mac: gives the bridge the layer's own panels that changed
     /// (`crate::overlay::mac`), drawn for a drawable of `size` (the last
@@ -676,6 +1108,7 @@ impl Metal {
             unsafe { self.bridge.call(Call::Panel, &mut args) };
             crate::live::answered(slot, args.value, args.ok != 0);
         }
+        tell_hdr(&self.bridge);
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
             let mut args = match &change.picture {
                 Some((width, height, pixels, inset)) => PanelArgs {
@@ -695,6 +1128,16 @@ impl Metal {
             // returns, and the bridge copies them into its texture.
             unsafe { self.bridge.call(Call::Panel, &mut args) };
         }
+    }
+
+    pub(crate) fn pad_audio(&self, block: &mut crate::dualsense::PadAudio) {
+        // SAFETY: entry 25 op 8 or 11 consumes the entire value-only block synchronously.
+        unsafe { self.bridge.call(Call::DualSense, block) };
+    }
+
+    pub(crate) fn dualsense(&self, sample: &mut crate::dualsense::Sample) -> bool {
+        // SAFETY: entry 25 takes one value-only wm_dualsense, valid until it returns.
+        unsafe { self.bridge.call(Call::DualSense, sample) == 0 }
     }
 
     /// The mouse look's input since the last call (`bridge::PollMouseArgs`); `None` until the window's monitor
@@ -744,6 +1187,60 @@ impl Metal {
         (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
 
+    /// `WINMAC_DIRECT_TEXTURES`: a shared buffer of `len` zeroed bytes, resident, over the whole of a
+    /// placement heap of its own ([`Metal::direct_texture`]); `None` also with an older bridge.
+    pub(crate) fn direct_heap(&self, len: usize) -> Option<SharedBuffer> {
+        let mut a = bridge::PlacedArgs { op: 3, size: len as u64, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0 && a.handle != 0 && a.offset != 0).then_some(SharedBuffer {
+            handle: a.handle,
+            gpu: a.resource_id,
+            cpu: a.offset as usize,
+        })
+    }
+
+    /// The size and alignment a texture of `desc` takes over a shared buffer's bytes.
+    pub(crate) fn direct_size(&self, desc: &TextureArgs) -> Option<(u64, u64)> {
+        let mut a = Self::placed_args(5, desc);
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0 && a.align != 0).then_some((a.size, a.align))
+    }
+
+    /// A texture of `desc` over the bytes from `offset` on of `buffer`, one of [`Metal::direct_heap`]'s.
+    pub(crate) fn direct_texture(&self, buffer: Handle, offset: u64, desc: &TextureArgs) -> Option<Object> {
+        let mut a = bridge::PlacedArgs { heap: buffer, offset, ..Self::placed_args(4, desc) };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0 && a.handle != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
+    }
+
+    /// The start-up check of `direct`: the GPU copies `rows` (every level's, of blocks of `element`
+    /// bytes) into a texture of `desc` placed in a heap of the check's own, whose bytes come back.
+    pub(crate) fn direct_rows_in(&self, desc: &TextureArgs, element: u32, rows: &[u8], region: &mut [u8]) -> bool {
+        self.direct_check(6, desc, element, rows, region)
+    }
+
+    /// The other way: `own` laid in that memory by the processor, and the rows the GPU reads there.
+    pub(crate) fn direct_rows_out(&self, desc: &TextureArgs, element: u32, own: &[u8], rows: &mut [u8]) -> bool {
+        self.direct_check(7, desc, element, own, rows)
+    }
+
+    fn direct_check(&self, op: u64, desc: &TextureArgs, element: u32, from: &[u8], to: &mut [u8]) -> bool {
+        let mut a = bridge::PlacedArgs {
+            heap: from.as_ptr() as u64,
+            offset: from.len() as u64,
+            handle: to.as_mut_ptr() as u64,
+            resource_id: to.len() as u64,
+            align: element.into(),
+            ..Self::placed_args(op, desc)
+        };
+        // SAFETY: the entry's struct; both ranges live through the call, which waits for the GPU.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        a.ok != 0
+    }
+
     fn placed_args(op: u64, d: &TextureArgs) -> bridge::PlacedArgs {
         bridge::PlacedArgs {
             op,
@@ -766,21 +1263,20 @@ impl Metal {
     }
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
-    /// height) when known, in WinMac's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    /// height) when known, in WinMac's window. `pq`: the plane is the title's
+    /// HDR10 picture (`WINMAC_HDR`), shown as it is on the HDR10 layer.
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
         // The settings menu's panel and what it changed, ahead of the present that shows them.
-        if crate::overlay::mac::wanted() || crate::live::pending() {
+        if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();
-        // `WINMAC_HEAP_PROFILE`: its lines, every ten seconds.
-        crate::heapprof::tick();
         let mut args = PresentArgs {
             frame,
             refit: u64::from(frame % REFIT == 0),
@@ -788,19 +1284,33 @@ impl Metal {
             overlay,
             pipes_left: crate::pipeline::making(),
             pipes_done: crate::pipeline::made_so_far(),
+            pq: u64::from(pq),
             ..Default::default()
         };
         // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Present, &mut args) };
+        let status = unsafe { self.bridge.call(Call::Present, &mut args) };
+        // The bridge has stopped presenting after Metal revoked access.
+        // Leave the hitch watch on the last real attempt and stop counting FPS.
+        const STATUS_DEVICE_REMOVED: i32 = 0xc00002b6_u32 as i32;
+        if status == STATUS_DEVICE_REMOVED {
+            return;
+        }
         let now = Instant::now();
         LAST_PRESENT_NS.store(now.duration_since(epoch()).as_nanos().max(1) as u64, Ordering::Relaxed);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        crate::lamps::frame(GPU_NS.load(Ordering::Relaxed));
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            if crate::frame_budget::enabled() {
+                p.budget.intervals.push(took);
+            }
+            if queue::stats_timing_on() {
+                p.frame_times.push(took);
+            }
             let limit = hitch_ms();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
@@ -814,6 +1324,7 @@ impl Metal {
                     p.gpu_all,
                     queue::upload_all_ns(),
                 ];
+                let waits = crate::stall::end_frame(took >= limit * 1_000_000);
                 if took >= limit * 1_000_000 {
                     p.hitches += 1;
                     let new: [u64; 4] = std::array::from_fn(|i| made[i].saturating_sub(p.before.0[i]));
@@ -823,12 +1334,16 @@ impl Metal {
                     tracing::info!(
                         frame,
                         ms = format_args!("{:.0}", took as f64 / 1e6),
+                        present_ms = format_args!("{:.2}", args.cpu_ns as f64 / 1e6),
+                        drawable_wait_ms = format_args!("{:.2}", args.waited_ns as f64 / 1e6),
+                        pipes_left = args.pipes_left,
                         guard_wait_ms = format_args!("{:.0}", ms(0)),
                         submit_ms = format_args!("{:.0}", ms(1)),
                         gpu_ms = format_args!("{:.0}", ms(2)),
                         upload_ms = format_args!("{:.0}", ms(3)),
                         new_pipelines = ?new,
                         new_wraps = wraps as i64 - p.before.1 as i64,
+                        waits = waits.as_deref().map(tracing::field::display),
                         "metal hitch: a frame longer than WINMAC_METAL_HITCH_MS"
                     );
                 }
@@ -846,6 +1361,9 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
+            if crate::frame_budget::enabled() {
+                p.budget.report(frames as u32, gpu_ms, frames / seconds);
+            }
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             let (pinned, buried, grave) = memory::held();
@@ -887,6 +1405,34 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 "metal frame summary"
             );
+            if queue::stats_timing_on() {
+                let ps = queue::take_phase_stats(frames);
+                let ft = p.frame_times.take_summary();
+                tracing::info!(
+                    frame,
+                    exec = format_args!("{:.1}", ps.exec),
+                    bitmap_ms = format_args!("{:.2}", ps.bitmap_ms),
+                    sync_ms = format_args!("{:.2}", ps.sync_ms),
+                    sub_ms = format_args!("{:.2}", ps.sub_ms),
+                    shadow_ms = format_args!("{:.2}", ps.shadow_ms),
+                    up_full_ms = format_args!("{:.2}", ps.up_full_ms),
+                    up_un_ms = format_args!("{:.2}", ps.up_un_ms),
+                    up_un_calls = format_args!("{:.1}", ps.up_un_calls),
+                    resolve_ms = format_args!("{:.2}", ps.resolve_ms),
+                    resolve_segs = format_args!("{:.1}", ps.resolve_segs),
+                    comp_ms = format_args!("{:.2}", ps.comp_ms),
+                    reap_ms = format_args!("{:.2}", ps.reap_ms),
+                    sub_wait_ms = format_args!("{:.2}", ps.sub_wait_ms),
+                    present_wait_ms = format_args!("{:.2}", ps.present_wait_ms),
+                    p50_ms = format_args!("{:.1}", ft.p50_ms),
+                    p95_ms = format_args!("{:.1}", ft.p95_ms),
+                    p99_ms = format_args!("{:.1}", ft.p99_ms),
+                    max_ms = format_args!("{:.1}", ft.max_ms),
+                    over_100ms = ft.over_100ms,
+                    "metal cpu breakdown"
+                );
+            }
+            crate::mask_count::log(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.
@@ -899,6 +1445,15 @@ impl Metal {
                     hits = format_args!("{:.0}", cache_hits as f64 / frames),
                     made = format_args!("{:.0}", cache_misses as f64 / frames),
                     "metal view cache: slots a frame written from a kept entry, and slots that made theirs"
+                );
+            }
+            // Batches of changed textures a frame, by who prepared them (`WINMAC_UPLOAD_HERE_KB`).
+            let [here, shared] = texture::here::take();
+            if here + shared != 0 {
+                tracing::info!(
+                    here = format_args!("{:.2}", here as f64 / frames),
+                    shared = format_args!("{:.2}", shared as f64 / frames),
+                    "texture upload batches a frame: prepared on the thread that asked, and shared out to helpers"
                 );
             }
             // Frames with the fast checks, zero pages found by comparison and upload plans skipped
@@ -933,10 +1488,24 @@ impl Metal {
                     "metal late entries: slot entries a frame written by the GPU after an upload, and copies a frame bound again while changed"
                 );
             }
+            let (page_entries, page_batches) = pages::take_gpu_page_patch_stats();
+            let deferred_forget_patches = crate::descriptor::metal::take_deferred_forget_patches();
+            if page_entries != 0 || deferred_forget_patches != 0 {
+                tracing::info!(
+                    page_entries,
+                    page_batches,
+                    deferred_forget_patches,
+                    "metal gpu patches: page-table K_COPY entries/batches and deferred-forget descriptor patches"
+                );
+            }
             // mac: streamed chunks final from placement to release (`WINMAC_FINAL_RANGES`), and what the
             // title's stream pool holds (`WINMAC_STREAM_CENSUS`); nothing without them.
             crate::streamed::census_line(p.frames.max(1) as u64);
             crate::pager::line(frames);
+            // mac: loaded textures in the game's memory (`WINMAC_DIRECT_TEXTURES`; nothing without it).
+            if let Some(line) = direct::line(frames) {
+                tracing::info!("{line}");
+            }
             if let Some(line) = texture::finals_line(frames) {
                 tracing::info!("{line}");
             }
@@ -952,7 +1521,7 @@ impl Metal {
             crate::hot_pages::log(frames);
             memory::zero_scan(frame);
             {
-                let [calls, read, textures, buffers] = crate::list::metal::barrier_group_counts();
+                let [calls, read, textures, buffers, skipped] = crate::list::metal::barrier_group_counts();
                 if read != 0 {
                     tracing::info!(
                         frame,
@@ -960,10 +1529,13 @@ impl Metal {
                         read,
                         textures,
                         buffers,
-                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, and their texture and buffer records"
+                        skipped,
+                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, their texture and buffer records, and skipped no-ops"
                     );
                 }
             }
+            // mac: loads of targets the title threw away (`WINMAC_METAL_DISCARD_LOADS`; nothing without it).
+            crate::list::discard::log(frames);
             if memory::lazy_residency() {
                 let [steps, used, used_bytes, bytes] = memory::lazy_counts();
                 tracing::info!(
@@ -1046,5 +1618,58 @@ impl Metal {
         tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
         p.window = Some(hwnd.0 as usize);
         true
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::{FrameTimeSummary, FrameTimes};
+
+    #[test]
+    fn the_hitch_watch_looks_often_only_for_a_long_frames_stacks() {
+        assert_eq!(super::hitch_look(true).as_millis(), 10);
+        // A stop is said after 5 s: the slow look is far below that.
+        assert_eq!(super::hitch_look(false).as_millis(), 250);
+    }
+
+    #[test]
+    fn frame_times_empty_and_single() {
+        let mut ft = FrameTimes::default();
+        assert_eq!(ft.take_summary(), FrameTimeSummary::default());
+
+        ft.push(33_500_000);
+        let s = ft.take_summary();
+        assert!((s.p50_ms - 33.5).abs() < 1e-6);
+        assert!((s.p95_ms - 33.5).abs() < 1e-6);
+        assert!((s.p99_ms - 33.5).abs() < 1e-6);
+        assert!((s.max_ms - 33.5).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 0);
+        // Drained for the next reporting window.
+        assert_eq!(ft.take_summary(), FrameTimeSummary::default());
+    }
+
+    #[test]
+    fn frame_times_odd_even_percentiles_and_stall_threshold() {
+        let mut ft = FrameTimes::default();
+        // Even count: 4 samples (unsorted), testing median average and 100 ms boundary.
+        for ns in [100_000_000u64, 20_000_000, 99_999_999, 40_000_000] {
+            ft.push(ns);
+        }
+        let s = ft.take_summary();
+        // Sorted: [20, 40, 99.999999, 100] -> median = (40 + 99.999999)/2 = 69.9999995 ms
+        assert!((s.p50_ms - 69.9999995).abs() < 1e-4);
+        assert!((s.max_ms - 100.0).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 1, "only >= 100_000_000 ns counts as over_100ms");
+
+        // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, max=101, over_100ms=2.
+        for ms in (1u64..=101).rev() {
+            ft.push(ms * 1_000_000);
+        }
+        let s = ft.take_summary();
+        assert!((s.p50_ms - 51.0).abs() < 1e-6);
+        assert!((s.p95_ms - 96.0).abs() < 1e-6);
+        assert!((s.p99_ms - 100.0).abs() < 1e-6);
+        assert!((s.max_ms - 101.0).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 2);
     }
 }

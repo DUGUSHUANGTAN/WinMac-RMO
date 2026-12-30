@@ -20,6 +20,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -115,6 +116,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -216,6 +219,59 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
+/// One hand-over between the host waves of a thread group, as `lower::exchange` wrote it: every thread stores to slots,
+/// the group meets at a barrier, and every thread loads. Its barriers keep every other access to its slots apart from
+/// its own, so it can go as a whole ([`opt::MEET`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Meeting {
+    /// Its instructions: the stores to the slots, the group barriers, and the loads.
+    pub stores: Vec<u32>,
+    pub barriers: Vec<u32>,
+    pub loads: Vec<u32>,
+    /// What it decides, if that is a skip.
+    pub skip: Option<Skip>,
+    /// What it reads of the console wave's first lane, if it is there for that.
+    pub first: Option<First>,
+}
+
+/// The value the first lane of the console wave with its EXEC bit set holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct First {
+    /// What the hand-over gives for it.
+    pub value: V,
+    /// What this thread holds itself.
+    pub own: V,
+    /// This thread's EXEC bit.
+    pub bit: V,
+}
+
+/// A branch every thread of a group takes alike.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Skip {
+    /// The block that branches.
+    pub block: usize,
+    /// What it branches on: what the group decided.
+    pub group: V,
+    /// What this thread would branch on by itself.
+    pub own: V,
+    /// How the group decides.
+    pub by: Votes,
+}
+
+/// How a group decides on one way for all its threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Votes {
+    /// It holds if it does for some thread; a thread for which it does not does nothing on that way (`emit::walk`, group
+    /// skips: checked there).
+    Idle,
+    /// It holds if it does for some thread.
+    Any,
+    /// It holds if it does for every thread.
+    All,
+    /// It holds if it does for the first thread.
+    First,
+}
+
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
@@ -238,9 +294,53 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
+    /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
+    pub fast_math_flags: u64,
+    /// Handles of the host's own tables (the page table of title memory, the view-stride table): the host
+    /// writes them between frames and no shader stores into what is loaded through these handles, so a load
+    /// through one reads the same wherever it stands ([`opt::TABLES`]).
+    pub host_tables: Vec<V>,
+    /// The hand-overs between the halves of the console's waves ([`Module::met`]).
+    pub meetings: Vec<Meeting>,
+    /// Loads of what one lane of the reader's console wave handed over, and that lane's number: every lane of the wave
+    /// that asks for the same one loads the same slot.
+    pub lane_reads: Vec<(V, V)>,
+    /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
+    pub one_wave: bool,
+    /// The thread group's size and the group-shared dwords the program has, for [`opt::BITS`].
+    pub lds_shape: Option<([u32; 3], u32)>,
 }
 
 impl Module {
+    /// How many instructions there are: where the next one made will be, for [`Module::met`].
+    pub fn made(&self) -> u32 {
+        self.insts.len() as u32
+    }
+
+    /// Notes the stores to, and loads from, group-shared memory and the barriers made since `from` ([`Module::made`]) as
+    /// one hand-over.
+    pub fn met(&mut self, from: u32, skip: Option<Skip>) {
+        let barrier = self.func_ids.get("dx.op.barrier").copied();
+        let mut met = Meeting { skip, ..Meeting::default() };
+        for i in from..self.made() {
+            match &self.insts[i as usize].op {
+                Op::Store(..) => met.stores.push(i),
+                Op::Load(_) => met.loads.push(i),
+                Op::Call(f, _) if Some(*f) == barrier => met.barriers.push(i),
+                _ => {}
+            }
+        }
+        self.meetings.push(met);
+    }
+
+    /// Notes what the hand-over noted last is for ([`Meeting::first`]).
+    pub fn met_for_first(&mut self, first: First) {
+        if let Some(met) = self.meetings.last_mut() {
+            met.first = Some(first);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -256,6 +356,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -323,6 +426,17 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The [`Module::fast_math_flags`] of a float operation on `a` and `b`: none beside a constant that is infinite or
+    /// no number. Programs multiply by infinity for a hard limit (saturated: 1 above zero, else 0), and Metal's compiler
+    /// takes a fast operation with infinity as undefined, so the limit was lost (8cb27ccf2d50c606).
+    fn float_flags(&self, a: V, b: V) -> u64 {
+        let endless = |v: V| match v {
+            V::Const(i) => matches!(self.consts[i as usize].1, Const::Float(x) if x & 0x7F80_0000 == 0x7F80_0000),
+            _ => false,
+        };
+        if endless(a) || endless(b) { 0 } else { self.fast_math_flags }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -332,6 +446,78 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Raw IEEE-754 bits of a constant `f32` (either a `Const::Float` or a
+    /// bitcast of a 32-bit integer constant).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(idx) => match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, inner)
+                    if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+                {
+                    self.int_value(inner).map(|k| k as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` may be constant-folded by the host compiler (so hardware
+    /// DAZ assumptions must not be relied on for it).
+    pub fn maybe_constant(&self, v: V) -> bool {
+        fn walk(m: &Module, v: V, seen: &mut HashMap<V, bool>) -> bool {
+            let V::Inst(i) = v else { return true };
+            if let Some(&r) = seen.get(&v) {
+                return r;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            seen.insert(v, true);
+            let mut all = |vs: &[V]| vs.iter().all(|&x| walk(m, x, seen));
+            let r = match &m.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => all(&[*a, *b]),
+                Op::Cast(_, a) | Op::Extract(a, _) => all(&[*a]),
+                Op::Select(c, t, f) => all(&[*c, *t, *f]),
+                Op::Call(f, args) => {
+                    let name = &m.funcs[*f as usize].name;
+                    ["unary.", "binary.", "tertiary."]
+                        .iter()
+                        .any(|k| name.starts_with(&format!("dx.op.{k}")))
+                        && all(args)
+                }
+                Op::Phi(_) => true,
+                _ => false,
+            };
+            seen.insert(v, r);
+            r
+        }
+        walk(self, v, &mut HashMap::new())
+    }
+
+    /// Whether `v` is an `Add`, `Sub`, `Mul`, or `dx.op.tertiary` opcode 46
+    /// (`FMad`) of type `ty` whose operands are all runtime (not
+    /// `maybe_constant`).
+    pub fn arith_of_unknowns(&self, v: V, ty: Ty) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        let args = match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => vec![*a, *b],
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name.starts_with("dx.op.tertiary.")
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
+            {
+                args[1..].to_vec()
+            }
+            _ => return false,
+        };
+        inst.ty == ty && !args.iter().any(|&a| self.maybe_constant(a))
     }
 
     #[cfg(test)]
@@ -557,13 +743,17 @@ impl Module {
     /// the module: "Flags must match usage").
     pub fn uses(&self) -> Uses {
         let plan = self.plan();
-        let wide = |t: Ty| self.types[t.0 as usize] == TypeDef::Int(64);
+        let note = |u: &mut Uses, t: Ty| match self.types[t.0 as usize] {
+            TypeDef::Int(64) => u.int64 = true,
+            TypeDef::Half | TypeDef::Int(16) => u.native16 = true,
+            _ => {}
+        };
         let mut u = Uses::default();
         for b in plan.layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
-                u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                note(&mut u, inst.ty);
+                for_each_operand(&inst.op, |v| note(&mut u, self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.createHandleFromHeap") {
@@ -1444,7 +1634,12 @@ impl Module {
         plan
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_uses(self.uses())
+    }
+
+    pub fn write_with_uses(&self, uses: Uses) -> Vec<u8> {
         let plan = self.plan();
         let (live, layout) = (&plan.live, &plan.layout);
         let void_ty = self.type_ids.get(&TypeDef::Void).copied().map(Ty);
@@ -1488,6 +1683,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1512,12 +1708,13 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        // DXC -enable-16bit-types changes the ABI of all three small types.
+        let layout_string = if uses.native16 {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record(3, &chars(layout_string));
         let first_const = u64::from(g_n) + u64::from(n);
         for g in self.globals.iter().zip(&kept_globals).filter(|(_, k)| **k != u32::MAX).map(|(g, _)| g) {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1733,7 +1930,15 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+                        let flags = if is_fp { self.float_flags(*a, *b) } else { 0 };
+                        if flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1819,6 +2024,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// Live native half or i16, after pruning.
+    pub native16: bool,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.
@@ -2132,6 +2339,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    #[test]
+    fn an_operation_with_infinity_is_not_fast() {
+        let mut m = Module { fast_math_flags: 0x19, ..Default::default() };
+        let [one, inf, less, nan] = [1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].map(|x| m.f32(x.to_bits()));
+        assert_eq!(m.float_flags(one, one), 0x19);
+        for v in [inf, less, nan] {
+            assert_eq!([m.float_flags(v, one), m.float_flags(one, v)], [0, 0]);
+        }
+        // A whole number with the same bits is none.
+        let whole = m.i32(0x7F80_0000);
+        assert_eq!(m.float_flags(whole, one), 0x19);
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

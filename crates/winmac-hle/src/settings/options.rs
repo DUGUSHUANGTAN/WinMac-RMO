@@ -1,10 +1,13 @@
 //! The layer's own options the settings file and the menu over the game
 //! offer (`crate::settings`): the native Metal backend's picture options
-//! and the mouse. Each left at default is as its environment variable
+//! and input controls. Each left at default is as its environment variable
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
 //! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
 //! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
+
+use winmac_gpu::dualsense::Control as Feedback;
+use winmac_gpu::hdr::Tune;
 
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,9 +28,38 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
+    /// from which the title makes its frame interval and its game clock's least step.
+    FrameRate,
+    /// How far world detail is drawn, as a part of the title's own distance (`crate::population::ask_detail`).
+    DetailDistance,
+    /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
+    FirstPerson,
+    /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
+    FirstPersonFov,
+    /// Post-processing screen effects (next-launch shader strips or code patches).
+    ScreenEffect(ScreenEffect),
+    /// Title motion blur settings (`frame_settings_mgr_apply` / `needs_update`).
+    MotionBlur(MotionBlur),
+    /// HDR10 output, and the title's HDR10 picture on this screen while it is on (`winmac_gpu::hdr::ask`).
+    Hdr(Tune),
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
+    /// Physical gamepad stick radial sensitivity (percent / 100.0).
+    StickSensitivity(Stick),
+    /// Physical gamepad stick response curve (0 linear, 1 quadratic).
+    StickCurve(Stick),
+    /// Options for the native Apple GameController route.
+    DualSense(Feedback),
+    TestSpeaker,
+}
+
+/// Which physical thumbstick a response curve setting applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stick {
+    Left,
+    Right,
 }
 
 /// The controls the Controls page sets (`crate::modules::gameinput`).
@@ -53,11 +85,31 @@ pub enum Control {
     ClickFights,
 }
 
+/// Screen effects that can be disabled on next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    Vignette,
+    DarkEdges,
+    DepthOfField,
+    HeatHaze,
+    AimVignette,
+}
+
+/// Title motion blur controls applied via the frame settings manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionBlur {
+    Enabled,
+    Limit,
+    Scale,
+}
+
 /// When a changed value takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     /// While the title runs.
     Now,
+    /// On the next launch.
+    NextLaunch,
 }
 
 /// The page of the menu and the section of the file.
@@ -65,8 +117,11 @@ pub enum When {
 pub enum Page {
     /// The native Metal backend's picture options.
     Picture,
+    /// HDR10 output and how it is fitted to the screen.
+    Hdr,
     /// The mouse.
     Controls,
+    DualSense,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -96,6 +151,15 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const STICK_SENSITIVITY: &[Choice] = &[
+    c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0),
+    c("125%", 1.25), c("150%", 1.5), c("200%", 2.0),
+];
+const STICK_CURVE: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
+    c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
+];
 
 /// Every option, in the file's and the menu's order.
 pub const SETTINGS: &[Setting] = &[
@@ -141,6 +205,231 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame-rate counter",
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_rate",
+        page: Page::Picture,
+        label: "Frame-rate limit",
+        about: "The most frames a second the title makes. It is the title's own setting, so the world keeps its speed at any limit (physics, driving and animation follow it). Set it only as high as your Mac holds steadily.",
+        target: Target::FrameRate,
+        choices: &[
+            c("20", 20.0), c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0),
+            c("50", 50.0), c("55", 55.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "detail_distance",
+        page: Page::Picture,
+        label: "Object detail distance",
+        about: "How far away buildings, trees and objects keep their detail, against the title's own distance (1). Lower shows them later and saves GPU time and memory; higher costs both.",
+        target: Target::DetailDistance,
+        choices: &[
+            c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1", 1.0), c("1.25", 1.25),
+            c("1.5", 1.5),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "Switches to the title's first-person camera (also toggled at any time with F7).",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal 16:9 field of view in first-person mode (70 to 120 degrees); default keeps the title's own lens.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0), c("75", 75.0), c("80", 80.0), c("85", 85.0), c("90", 90.0),
+            c("95", 95.0), c("100", 100.0), c("105", 105.0), c("110", 110.0), c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Post-processing screen vignette. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Dark edge gradient on composites and local exposure. Turn off to strip on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Post-processing depth of field blur. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DepthOfField),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Post-processing heat distortion shimmer. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim & speed vignette",
+        about: "Darker exposure spot-meter vignette when aiming or moving fast. Takes effect on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "motion_blur",
+        page: Page::Picture,
+        label: "Motion blur",
+        about: "The title's motion blur.",
+        target: Target::MotionBlur(MotionBlur::Enabled),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_limit",
+        page: Page::Picture,
+        label: "Motion blur limit",
+        about: "Maximum motion blur length in pixels (the title's default is 16).",
+        target: Target::MotionBlur(MotionBlur::Limit),
+        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_scale",
+        page: Page::Picture,
+        label: "Motion blur scale",
+        about: "Strength multiplier on motion blur length (the title's default is 1).",
+        target: Target::MotionBlur(MotionBlur::Scale),
+        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Hdr,
+        label: "HDR",
+        about: "Brighter lights and sky on a screen with HDR. A game started without HDR gets it at its next start.",
+        target: Target::Hdr(Tune::Output),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Hdr,
+        label: "HDR brightness",
+        about: "How bright plain white is in the picture, in nits. More is brighter. Default: as the game's own Paper White says.",
+        target: Target::Hdr(Tune::PaperWhite),
+        choices: &[
+            c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0), c("350", 350.0), c("400", 400.0),
+            c("450", 450.0), c("500", 500.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_shadows",
+        page: Page::Hdr,
+        label: "HDR dark areas",
+        about: "Makes dark streets, rooms and nights easier to see. Lamps, signs and the sky stay as they are. 4 looks flat.",
+        target: Target::Hdr(Tune::Shadows),
+        choices: &[c("off", 0.0), c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_black",
+        page: Page::Hdr,
+        label: "HDR black level",
+        about: "The darkest your screen can show, in nits. Raise it if dark places are one black patch.",
+        target: Target::Hdr(Tune::Black),
+        choices: &[c("off", 0.0), c("0.02", 0.02), c("0.05", 0.05), c("0.1", 0.1), c("0.2", 0.2)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_hud",
+        page: Page::Hdr,
+        label: "HDR HUD brightness",
+        about: "How bright the white of the HUD is, in nits. It can only be made darker than the title draws it.",
+        target: Target::Hdr(Tune::Hud),
+        choices: &[c("off", 0.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_saturation",
+        page: Page::Hdr,
+        label: "HDR saturation",
+        about: "How strong colours are, against the title's own.",
+        target: Target::Hdr(Tune::Saturation),
+        choices: &[
+            c("80%", 80.0), c("90%", 90.0), c("100%", 100.0), c("110%", 110.0), c("120%", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_tone_map",
+        page: Page::Hdr,
+        label: "HDR tone mapper",
+        about: "Fits bright parts smoothly into what the screen can show, so clouds keep their detail. Off: the title's own.",
+        target: Target::Hdr(Tune::ToneMap),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_cap",
+        page: Page::Hdr,
+        label: "HDR highlight cap",
+        about: "Nothing goes brighter than the screen can show at this moment. It follows the screen's brightness.",
+        target: Target::Hdr(Tune::Cap),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_peak",
+        page: Page::Hdr,
+        label: "HDR peak",
+        about: "The brightest your screen can show, in nits. Default: what macOS says.",
+        target: Target::Hdr(Tune::Peak),
+        choices: &[
+            c("300", 300.0), c("400", 400.0), c("500", 500.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0),
+            c("1300", 1300.0), c("1600", 1600.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_preset",
+        page: Page::Hdr,
+        label: "HDR preset",
+        about: "A start for your screen: Apple's XDR, an OLED, or DisplayHDR 400. The HDR options below win over it.",
+        target: Target::Hdr(Tune::Preset),
+        choices: &[c("off", 0.0), c("xdr", 1.0), c("oled", 2.0), c("hdr400", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_split",
+        page: Page::Hdr,
+        label: "HDR before / after",
+        about: "The left half shows the title's own picture, the right half what the HDR options make of it.",
+        target: Target::Hdr(Tune::Split),
         choices: SWITCH,
         when: When::Now,
     },
@@ -225,4 +514,188 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
     },
+    Setting {
+        key: "left_stick_sensitivity",
+        page: Page::Controls,
+        label: "Left stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical left thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Left),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "left_stick_curve",
+        page: Page::Controls,
+        label: "Left stick curve",
+        about: "Response curve for the physical left thumbstick: linear or quadratic (finer control near center).",
+        target: Target::StickCurve(Stick::Left),
+        choices: STICK_CURVE,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_sensitivity",
+        page: Page::Controls,
+        label: "Right stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical right thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Right),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_curve",
+        page: Page::Controls,
+        label: "Right stick curve",
+        about: "Response curve for the physical right thumbstick: linear or quadratic (finer aim near center).",
+        target: Target::StickCurve(Stick::Right),
+        choices: STICK_CURVE,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_grip",
+        page: Page::DualSense,
+        label: "Grip vibration",
+        about: "Adjust both grips from off to 10. Trigger vibration and resistance have their own settings.",
+        target: Target::DualSense(Feedback::Grip),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_boost",
+        page: Page::DualSense,
+        label: "Soft vibration boost",
+        about: "Make faint grip vibrations easier to feel. Silence stays silent and full-strength impacts stay the same.",
+        target: Target::DualSense(Feedback::Boost),
+        choices: &[c("off", 0.0), c("light", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_pulses",
+        page: Page::DualSense,
+        label: "Short grip pulses",
+        about: "Keep brief grip vibrations that would otherwise end between controller updates.",
+        target: Target::DualSense(Feedback::Pulses),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_split",
+        page: Page::DualSense,
+        label: "Grip routing",
+        about: "Split sends low tones left and high tones right. Falls back to combined when separate grips are unavailable.",
+        target: Target::DualSense(Feedback::Split),
+        choices: &[c("combined", 0.0), c("split", 1.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_trigger",
+        page: Page::DualSense,
+        label: "Trigger vibration",
+        about: "Adjust L2 and R2 vibration from off to 10. Resistance takes priority while a vehicle stop is active.",
+        target: Target::DualSense(Feedback::Trigger),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_resistance",
+        page: Page::DualSense,
+        label: "Vehicle resistance",
+        about: "Adjust the strength of the accelerator and brake stops near 70% travel.",
+        target: Target::DualSense(Feedback::Resistance),
+        choices: &[c("off", 0.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0),
+                   c("25%", 25.0), c("30%", 30.0), c("35%", 35.0), c("40%", 40.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_speed_limiter",
+        page: Page::DualSense,
+        label: "Adaptive speed limiter",
+        about: "Follow the road speed target while accelerating. Brake or squeeze R2 to 88% to override. Vehicle resistance is separate.",
+        target: Target::DualSense(Feedback::Limiter),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_adaptive",
+        page: Page::DualSense,
+        label: "Adaptive resistance",
+        about: "Strength of game trigger effects outside vehicles. Vehicle stops and trigger vibration have separate controls.",
+        target: Target::DualSense(Feedback::Adaptive),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_light",
+        page: Page::DualSense,
+        label: "Light bar",
+        about: "Follow game colors, restore the system color, turn the light off or use a fixed color. Custom uses the launch RGB value.",
+        target: Target::DualSense(Feedback::Light),
+        choices: &[c("system", 0.0), c("game", 1.0), c("custom", 2.0), c("off", 3.0),
+                   c("blue", 4.0), c("red", 5.0), c("amber", 6.0), c("white", 7.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_audio",
+        page: Page::DualSense,
+        label: "USB haptics",
+        about: "Trace measures haptic audio without playing it. USB replaces grip rumble over a cable or Bluetooth. Experimental.",
+        target: Target::DualSense(Feedback::Audio),
+        choices: &[c("off", 0.0), c("trace", 1.0), c("USB", 2.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_gain",
+        page: Page::DualSense,
+        label: "USB strength",
+        about: "Lower this for gentler vibration, also on Bluetooth. Off also mutes the controller speaker.",
+        target: Target::DualSense(Feedback::Gain),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_controller_speaker",
+        page: Page::DualSense,
+        label: "Controller speaker",
+        about: "Copy supported game sounds to the pad. Normal speakers keep game audio. Off mutes all controller speaker sounds.",
+        target: Target::DualSense(Feedback::Speaker),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_scanner",
+        page: Page::DualSense,
+        label: "Police scanner",
+        about: "Dispatch plays when the game sends it. Automatic adds nearby radio during quiet periods. Off mutes only the scanner.",
+        target: Target::DualSense(Feedback::Scanner),
+        choices: &[c("off", 0.0), c("Dispatch", 1.0), c("Environmental radio", 2.0), c("Automatic", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_speaker_level",
+        page: Page::DualSense,
+        label: "Speaker volume",
+        about: "Controller speaker only. Zero mutes the copy. Grip strength and the Mac volume stay unchanged.",
+        target: Target::DualSense(Feedback::SpeakerLevel),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_touchpad",
+        page: Page::DualSense,
+        label: "Touchpad",
+        about: "Drag the open map with one finger, pinch with two. Swipes tap the D-pad outside the map. Clicking always sends View.",
+        target: Target::DualSense(Feedback::Touchpad),
+        choices: &[c("click", 0.0), c("map", 1.0), c("swipes", 2.0), c("both", 3.0)],
+        when: When::Now,
+    },
 ];
+
+// Menu only. Never include this action in the settings file.
+pub(super) static TEST_SPEAKER: Setting = Setting {
+    key: "",
+    page: Page::DualSense,
+    label: "Test speaker",
+    about: "Enable Controller speaker and USB playback. Leave the pad jack empty. Press Cross or Enter for two notes even with Police scanner off.",
+    target: Target::TestSpeaker,
+    choices: &[],
+    when: When::Now,
+};

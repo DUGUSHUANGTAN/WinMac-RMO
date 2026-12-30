@@ -5,7 +5,40 @@
 
 use super::*;
 
+// Split 1/(2^w - 1) so that every in-range integer times the high part
+// is exact. The rounded low product corrects the last bit of the sum.
+fn norm_scale(w: u32) -> (u32, u32) {
+    match w {
+        2 => (0x3eaa_aaa8, 0x33aa_aaab),
+        8 => (0x3b80_8000, 0x3380_8081),
+        10 => (0x3a80_2000, 0x3080_2008),
+        15 => (0x3800_0000, 0x3080_0100),
+        _ => unreachable!(),
+    }
+}
+
 impl Lower<'_> {
+    /// [`Self::integer_view`] for a typed access that may have to choose between a float and an integer view of the
+    /// buffer: `None` where the float one does for every format (`opt::TYPED_ONE`). Which registers a read fills with
+    /// what, and what a write makes of them, then follows from the format alone. Apple family 9: every format read
+    /// and written both ways on an M3 Max, bit for bit; a float format written through an integer view rounds
+    /// otherwise, so the float view is the one to use.
+    fn typed_kind(&mut self, h: V) -> Option<(V, V)> {
+        if self.s.clean & crate::emit::bitcode::opt::TYPED_ONE != 0 {
+            return None;
+        }
+        self.integer_view(h)
+    }
+
+    fn split_norm(&mut self, x: V, w: u32) -> V {
+        let (hi, lo) = norm_scale(w);
+        let f = self.s.m.cast(self.cur, Cast::SiToFp, x, self.s.t.f32);
+        let (hi, lo) = (self.s.m.f32(hi), self.s.m.f32(lo));
+        let err = self.s.m.bin(self.cur, Bin::Mul, f, lo);
+        let r = self.fmad(f, hi, err);
+        self.as_int(r)
+    }
+
     /// A 32-bit typed load through independently annotated float and integer
     /// handles. The view's format is dynamic, so the overloads must be in
     /// mutually exclusive branches: executing `bufferLoad.i32` on a float view
@@ -128,6 +161,17 @@ impl Lower<'_> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
+                Numeric::Unorm if self.x.mac.native_metal && matches!(w, 2 | 8 | 10) => {
+                    self.split_norm(field, w)
+                }
+                Numeric::Snorm if self.x.mac.native_metal && w == 16 => {
+                    let s = signed(self);
+                    // The two lowest codes both represent -1.
+                    let floor = self.s.m.i32((-32767i32) as u32);
+                    let min = self.s.m.cmp(c, pred::SLT, s, floor);
+                    let s = self.s.m.select(c, min, floor, s);
+                    self.split_norm(s, 15)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -567,7 +611,7 @@ impl Lower<'_> {
                 } else {
                     (element, self.s.m.i32(0))
                 };
-                let integer = self.integer_view(h).map(|(integer, _)| integer);
+                let integer = self.typed_kind(h).map(|(integer, _)| integer);
                 let integer_h = if integer.is_some() {
                     Some(self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?)
                 } else {
@@ -613,7 +657,7 @@ impl Lower<'_> {
                     self.s.m.terminate(float_block, Term::Br(join));
                     self.cur = join;
                 } else {
-                    let mut args = vec![h, element, iu];
+                    let mut args = vec![h, at_element, iu];
                     args.extend(vals.iter().map(|&x| self.as_float(x)));
                     args.push(self.s.m.i8(0xF));
                     self.s.op(
@@ -756,7 +800,7 @@ impl Lower<'_> {
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             let index = index.unwrap_or(self.s.m.i32(0));
             let index = self.gapped(h, index);
-            let xs = if let Some((integer, _)) = self.integer_view(h) {
+            let xs = if let Some((integer, _)) = self.typed_kind(h) {
                 let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
                 self.typed_buffer_load(h, integer_h, index, integer, count)
             } else {
@@ -865,5 +909,36 @@ impl Lower<'_> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_scale;
+
+    fn check(code: i32, width: u32) {
+        let (hi, lo) = norm_scale(width);
+        let (hi, lo) = (f32::from_bits(hi), f32::from_bits(lo));
+        let x = code as f32;
+        let expected = (f64::from(code) / f64::from((1 << width) - 1)) as f32;
+        assert_eq!(f64::from(x * hi), f64::from(x) * f64::from(hi));
+        assert_eq!((x * hi + x * lo).to_bits(), expected.to_bits());
+        assert_eq!(x.mul_add(hi, x * lo).to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn metal_unorm_rounds_every_code() {
+        for width in [2, 8, 10] {
+            for code in 0..1 << width {
+                check(code, width);
+            }
+        }
+    }
+
+    #[test]
+    fn metal_snorm16_rounds_every_code() {
+        for code in i16::MIN..=i16::MAX {
+            check(i32::from(code).max(-32767), 15);
+        }
     }
 }

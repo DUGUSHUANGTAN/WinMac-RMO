@@ -20,7 +20,7 @@
 //!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
-//! is lost.
+//! is lost, unless [`once`] has its program (`WINMAC_ONE_TIME_DRAWS=1`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::once;
 use super::screen;
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -50,6 +51,8 @@ pub(crate) struct Pending {
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
+    /// A draw the title makes once (see [`once`]): a screen pass too.
+    once: once::Once,
     /// Its shader named by `WINMAC_SKIP_PIPELINES`, if one is: it has no
     /// host pipeline and is never queued.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -72,6 +75,17 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         skip_hashes: &[String],
     ) -> Pending {
+        let once = once::on() && once::drawn_once(&shaders);
+        Self::with_once(shaders, graphics, skip_hashes, once)
+    }
+
+    /// [`Pending::new`]; `once`: as a draw the title makes once.
+    fn with_once(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        skip_hashes: &[String],
+        once: bool,
+    ) -> Pending {
         let key = key(&shaders, graphics.as_deref());
         #[cfg(feature = "diagnostics")]
         log("created", &key, || {
@@ -84,8 +98,13 @@ impl Pending {
         if skipped_shader.is_some() {
             let _ = made.set(None);
         }
+        let over_screen = screen_pass(&shaders, graphics.as_deref());
+        if once {
+            tracing::info!(?shaders, over_screen, "a pipeline of a draw the title makes once (WINMAC_ONE_TIME_DRAWS)");
+        }
         Pending {
-            screen: screen::budget().is_some() && screen_pass(&shaders, graphics.as_deref()),
+            screen: screen::budget().is_some() && (over_screen || once),
+            once: once::Once::new(once),
             key,
             shaders,
             graphics,
@@ -330,19 +349,60 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
-    if !p.used.swap(true, Ordering::Relaxed) {
+    // Once set, used stays true. Racing first callers still need the swap
+    // to elect one notifier. The OnceLocks publish the actual pipeline.
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
     }
     if p.made.get().is_none() {
         start(p, true);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        if let Some(allowance) = compute_wait(p) {
+            wait_compute(&COMPUTE_WAITS, p, frame, allowance);
+        } else {
+            wait(p, frame);
+        }
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// A separate wait budget for compute passes feeding later passes, such as
+/// skinning and blendshapes. Zero retains the shared pipeline budget.
+fn compute_wait(p: &Pending) -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    if p.graphics.is_some() || p.screen || !crate::metal::on() {
+        return None;
+    }
+    let ms = *MS.get_or_init(|| {
+        std::env::var("WINMAC_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(100)
+    });
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+static COMPUTE_WAITS: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
+
+fn wait_compute(waits: &Mutex<(u64, Duration)>, p: &Pending, frame: u64, allowance: Duration) {
+    // Serialize accounting so concurrent recording threads share one allowance.
+    let mut spent = waits.lock().unwrap_or_else(|e| e.into_inner());
+    if frame < spent.0 || p.made.get().is_some() {
+        return;
+    }
+    if frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = allowance.saturating_sub(spent.1);
+    // A sub-millisecond wait can take a whole Wine timer tick.
+    if left >= Duration::from_millis(1) {
+        spent.1 += wait_made(p, left);
+    }
 }
 
 /// The Metal pipeline (`WINMAC_GPU=metal`), queued on first use and waited for
@@ -443,6 +503,11 @@ fn wait(p: &Pending, frame: u64) {
     if left.is_zero() {
         return;
     }
+    WAITED_US.fetch_add(wait_made(p, left).as_micros() as u64, Ordering::Relaxed);
+}
+
+fn wait_made(p: &Pending, left: Duration) -> Duration {
+    let _wait = crate::stall::scope(crate::stall::Wait::Pipeline);
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,16 +521,17 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    started.elapsed()
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
 /// time screen passes have before the next present. False if none is left,
 /// and `p` waits as the others do.
 fn wait_long(p: &Pending) -> bool {
-    let Some(left) = screen::left(crate::queue::presented()) else {
+    let Some(left) = screen::left(crate::queue::presented(), p.once.waits_long()) else {
         return false;
     };
+    let _wait = crate::stall::scope(crate::stall::Wait::Pipeline);
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -482,6 +548,7 @@ fn wait_long(p: &Pending) -> bool {
     drop(held);
     let made = p.made.get().is_some();
     if !made {
+        p.once.ran_out();
         screen::ran_out();
     }
     let ms = started.elapsed().as_millis() as u64;
@@ -542,7 +609,14 @@ fn queue(p: Arc<Pending>, now: bool) {
         return;
     }
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    let prioritize = now && compute_wait(&p).is_some();
+    let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if prioritize {
+        queues[0].push_front(p);
+    } else {
+        queues[usize::from(!now)].push_back(p);
+    }
+    drop(queues);
     work.notify_one();
 }
 
@@ -557,7 +631,8 @@ fn work(kind: usize) {
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let level = crate::thread_order::given(THREAD_PRIORITY_BELOW_NORMAL.0);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
         }
     }
     let (lock, work) = &QUEUES[kind];
@@ -639,6 +714,31 @@ mod tests {
         assert_eq!(live_budget(true, false, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(COMPUTE_BURST_MS));
         assert_eq!(live_budget(true, true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
         assert_eq!(live_budget(true, false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+    }
+
+    #[test]
+    fn pending_compute_passes_share_one_wait_allowance_per_frame() {
+        let waits = Mutex::new((0, Duration::ZERO));
+        let first = Pending::new(Vec::new(), None, &[]);
+        let second = Pending::new(Vec::new(), None, &[]);
+        let allowance = Duration::from_millis(10);
+
+        wait_compute(&waits, &first, 7, allowance);
+        let spent = waits.lock().unwrap().1;
+        assert!(spent >= allowance);
+        assert!(first.made.get().is_none());
+
+        wait_compute(&waits, &second, 7, allowance);
+        assert_eq!(*waits.lock().unwrap(), (7, spent));
+
+        assert!(second.made.set(None).is_ok());
+        wait_compute(&waits, &second, 8, allowance);
+        assert_eq!(*waits.lock().unwrap(), (7, spent));
+
+        wait_compute(&waits, &first, 8, allowance);
+        let (frame, spent) = *waits.lock().unwrap();
+        assert_eq!(frame, 8);
+        assert!(spent >= allowance);
     }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
@@ -741,6 +841,55 @@ mod tests {
         assert!(!screen_pass(&[shader("mesh"), shader("pixel")], Some(&state)));
         assert!(!screen_pass(&[shader("vertex"), shader("pixel")], None));
         assert!(!screen_pass(&[shader("compute")], None));
+    }
+
+    /// A draw the title makes once, with depth and so no pass over the screen, whose pipeline is made after the
+    /// frame's half second: left out as the others are, and with `WINMAC_ONE_TIME_DRAWS=1` waited for, also while a
+    /// screen pass's wait has run out.
+    #[test]
+    fn a_one_time_draw_is_there_when_its_pipeline_takes_longer() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+        let shader = |stage, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.into(),
+                full_hash: [0; 32],
+                size: 0,
+                container: Mutex::new(Vec::new()),
+                translated: OnceLock::new(),
+                spilled: OnceLock::new(),
+                options: None,
+            })
+        };
+        let shaders = [shader("vertex", "0123456789abcdef"), shader("pixel", "c0a7fe77b1862e10")];
+        assert!(once::drawn_once(&shaders) && !once::drawn_once(&shaders[..1]));
+        let state = || {
+            let mut g = GraphicsState::default();
+            g.depth_format = DXGI_FORMAT_D32_FLOAT;
+            Some(Box::new(g))
+        };
+        // The pipeline is made 0.9 s after the draw asks for it; what the draw finds.
+        let draw = |p: Pending, frame: u64| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(900));
+                    let _ = p.made.set(None);
+                    let _held = DONE.0.lock().unwrap();
+                    DONE.1.notify_all();
+                });
+                wait(&p, frame);
+                p.made.get().is_some()
+            })
+        };
+        let pending = |once| Pending::with_once(shaders.to_vec(), state(), &[], once);
+        assert!(!pending(false).screen && pending(true).screen);
+        assert!(!draw(pending(false), 9_000_001), "past the half second, left out");
+        assert!(draw(pending(true), 9_000_002));
+        // A screen pass's wait has run out.
+        screen::queued();
+        screen::ran_out();
+        assert!(draw(pending(true), 9_000_003));
+        screen::made();
     }
 
     /// In every build, not only with diagnostics.

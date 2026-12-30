@@ -1,5 +1,5 @@
-//! The PC keyboard and mouse layout (`WINMAC_KEYMAP=pc`) as a virtual gamepad, after LARP's
-//! (github.com/larpcity/larp, GPL-3.0-or-later). The bindings are [`super::bind`]'s; what depends on the title
+//! The PC keyboard and mouse layout (`WINMAC_KEYMAP=pc`) as a virtual gamepad, after
+//! earlier GPL-3.0-or-later projects (see NOTICE). The bindings are [`super::bind`]'s; what depends on the title
 //! (the wheel, the pilot's seat, the map) is [`crate::modules::title_controls`]'s, on the supported build.
 //!
 //! - At the wheel: W / S are gas / brake, A / D steer, Space the handbrake, Shift / Ctrl lean, the left button RB,
@@ -23,7 +23,7 @@ use super::{
 use crate::modules::title_controls::Title;
 use crate::settings::options::Control;
 
-const MOUSE_LEFT: u8 = 0x01;
+pub(super) const MOUSE_LEFT: u8 = 0x01;
 const MOUSE_RIGHT: u8 = 0x02;
 const MOUSE_MIDDLE: u8 = 0x04;
 const F5: u8 = 0x74;
@@ -108,9 +108,54 @@ const MAP_PAN_PAY: f32 = 0.35;
 const FLY_RANGE: f32 = 150.0;
 const FLY_RETURN: f32 = 350_000.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub(super) enum Context {
+    #[default]
+    Foot,
+    Menu,
+    Drive,
+    Flight,
+}
+
+/// Reserved keys must also be excluded from the on-foot labels inherited in a vehicle.
+pub(super) fn claimed_keys(map: &Bindings, driving: bool, flying: bool) -> Vec<u8> {
+    let mut claimed: Vec<u8> = Vec::new();
+    let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
+        for action in actions {
+            claimed.extend_from_slice(map.keys(action));
+        }
+    };
+    if flying {
+        claim(
+            &mut claimed,
+            &[
+                "flight_throttle_up",
+                "flight_throttle_down",
+                "flight_yaw_left",
+                "flight_yaw_right",
+                "flight_pitch_down",
+                "flight_pitch_up",
+                "flight_roll_left",
+                "flight_roll_right",
+                "flight_fire",
+                "flight_gear",
+            ],
+        );
+    } else if driving {
+        claim(
+            &mut claimed,
+            &["handbrake", "horn", "radio_wheel", "headlights", "drive_gas", "drive_brake", "drive_left", "drive_right"],
+        );
+        claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
+    }
+    claimed
+}
+
 /// What a poll asks of the mouse look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
+    pub context: Context,
     /// The camera does not turn: the mouse is on the wheel, a stick or the map.
     pub paused: bool,
     /// The camera's speed, over the settings menu's.
@@ -146,7 +191,11 @@ pub(super) struct Play {
     map_pan: (f32, f32),
     /// Where the mouse has put the flying stick, and when.
     fly: ((f32, f32), u64),
+    /// Where the mouse has turned the sticks while `spin` is held; `None` until it moves in this hold.
+    spin: Option<(f32, f32)>,
 }
+
+
 
 /// A stick from a place in the unit square: its direction, past the title's dead zone.
 fn past_dead_zone((x, y): (f32, f32)) -> (f32, f32) {
@@ -219,6 +268,15 @@ impl Play {
         let driving = title.driving && !self.on_foot_keys && option(Control::KeyboardDriving, "keyboard_driving") != 0.0;
         let tab = held("weapon_wheel");
         let mut look = Look {
+            context: if title.map || !title.playing {
+                Context::Menu
+            } else if flying {
+                Context::Flight
+            } else if driving && !tab {
+                Context::Drive
+            } else {
+                Context::Foot
+            },
             paused: false,
             speed: map.option("sensitivity"),
             zoom: 1.0,
@@ -310,35 +368,7 @@ impl Play {
         }
 
         // The keys a mode takes from their on-foot actions.
-        let mut claimed: Vec<u8> = Vec::new();
-        let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
-            for action in actions {
-                claimed.extend_from_slice(map.keys(action));
-            }
-        };
-        if flying {
-            claim(
-                &mut claimed,
-                &[
-                    "flight_throttle_up",
-                    "flight_throttle_down",
-                    "flight_yaw_left",
-                    "flight_yaw_right",
-                    "flight_pitch_down",
-                    "flight_pitch_up",
-                    "flight_roll_left",
-                    "flight_roll_right",
-                    "flight_fire",
-                    "flight_gear",
-                ],
-            );
-        } else if driving && !tab {
-            claim(
-                &mut claimed,
-                &["handbrake", "horn", "radio_wheel", "headlights", "drive_gas", "drive_brake", "drive_left", "drive_right"],
-            );
-            claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
-        }
+        let claimed = claimed_keys(map, driving && !tab, flying);
 
         let mut buttons = 0;
         for &(action, bits) in BUTTONS {
@@ -488,7 +518,7 @@ impl Play {
             }
         }
 
-        // Shift + N is a prompt of its own (both sticks pressed), also where Shift leans or does nothing.
+        // Shift + C is a prompt of its own (both sticks pressed), also where Shift leans or does nothing.
         if held("crouch") && held("look_behind") {
             out.buttons |= LEFT_STICK | RIGHT_STICK;
         }
@@ -556,19 +586,30 @@ impl Play {
         // `spin` held (V): the sticks pushed towards each other (left right, right left), whatever seat the player is in,
         // for the hotwire prompt's two gauges, which the keys cannot do at the wheel
         // (W / S are the triggers there) and the mouse cannot do while it turns the camera.
+        // A break-in's single gauge fills as the right stick is turned. With the mouse moving while `spin` is held,
+        // `spin` is the right stick's drag (as `right_stick_drag`): the stick follows the mouse and stays where it is
+        // left, and the left stick stays the movement keys' (moving it walks away from the door).
         if held("spin") {
-            // The hotwire's two gauges fill with the sticks pushed towards each other and held: the left one
-            // right, the right one left (`spin_flip` swaps them).
-            let x = if map.option("spin_flip") != 0.0 { -1.0 } else { 1.0 };
-            (out.left_x, out.left_y) = (x, 0.0);
-            (out.right_x, out.right_y) = (-x, 0.0);
+            if motion != (0.0, 0.0) || self.spin.is_some() {
+                let range = map.option("stick_drag_range").clamp(50.0, 5000.0);
+                let place = Self::travel(self.spin.unwrap_or_default(), motion, range);
+                self.spin = Some(place);
+                (out.right_x, out.right_y) = past_dead_zone(place);
+            } else {
+                // The hotwire's two gauges fill with the sticks pushed towards each other and held: the left one
+                // right, the right one left (`spin_flip` swaps them).
+                let x = if map.option("spin_flip") != 0.0 { -1.0 } else { 1.0 };
+                (out.left_x, out.left_y) = (x, 0.0);
+                (out.right_x, out.right_y) = (-x, 0.0);
+            }
             look.paused = true;
+        } else {
+            self.spin = None;
         }
         (out, look)
     }
 }
 
-/// One turn of the sticks while `spin` is held, in microseconds.
 
 #[cfg(test)]
 mod tests {
@@ -613,11 +654,32 @@ mod tests {
     }
 
     #[test]
+    fn v_with_the_mouse_moving_drags_the_right_stick_as_r_does() {
+        let mut play = Play::default();
+        // Held still, V pushes the sticks together (the hotwire).
+        let (pad, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 0);
+        assert_eq!((pad.left_x, pad.right_x), (1.0, -1.0));
+        // With the mouse moving, V is R's drag: the right stick follows, the left one is left alone.
+        let (pad, look) = play.apply(PadState::default(), b"V", FOOT, (0.0, -1000.0), 8_000);
+        let (r, _) = Play::default().apply(PadState::default(), b"R", FOOT, (0.0, -1000.0), 8_000);
+        assert!(look.paused);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+        assert_eq!((pad.right_x, pad.right_y), (r.right_x, r.right_y));
+        assert!(pad.right_y > 0.9);
+        // Still, it stays where it was left; let go, and the next hold starts as the hotwire's again.
+        let (still, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 24_000);
+        assert_eq!((still.right_x, still.right_y), (pad.right_x, pad.right_y));
+        play.apply(PadState::default(), &[], FOOT, (0.0, 0.0), 32_000);
+        let (pad, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 40_000);
+        assert_eq!((pad.left_x, pad.right_x), (1.0, -1.0));
+    }
+
+    #[test]
     fn backspace_matches_the_b_prompt_even_during_gameplay() {
         let menu = Title { playing: false, ..FOOT };
         for title in [menu, MAP, FOOT, WHEEL, PILOT] {
             assert_eq!(poll(&[0x08], title).0.buttons, B);
-            assert_eq!(poll(&[b'C'], title).0.buttons, 0);
+            assert_eq!(poll(&[b'Y'], title).0.buttons, 0);
         }
         assert_eq!(poll(&[0xA2], menu).0.buttons, 0);
         assert_eq!(poll(&[0xA2], MAP).0.buttons, 0);
@@ -651,6 +713,46 @@ mod tests {
     }
 
     #[test]
+    fn labels_follow_the_active_layout() {
+        let mut play = Play::default();
+        let mut context = |keys: &[u8], title| {
+            play.apply(PadState::default(), keys, title, (0.0, 0.0), 0).1.context
+        };
+        assert_eq!(context(&[], FOOT), Context::Foot);
+        assert_eq!(context(&[], WHEEL), Context::Drive);
+        assert_eq!(context(&[9], WHEEL), Context::Foot);
+        assert_eq!(context(&[], Title { map: true, ..WHEEL }), Context::Menu);
+        assert_eq!(context(&[], PILOT), Context::Flight);
+        assert_eq!(context(&[F5], WHEEL), Context::Foot);
+        assert_eq!(context(&[], PILOT), Context::Foot);
+        assert_eq!(context(&[F5], WHEEL), Context::Drive);
+        assert_eq!(context(&[], FOOT), Context::Foot);
+    }
+
+    #[test]
+    fn vehicle_labels_match_the_buttons_actually_sent() {
+        use super::super::{Style, prompt_keys};
+        use winmac_core::pad::PadControl as C;
+        for (title, style, control, expected) in [
+            (WHEEL, Style::DriveKeys, C::RightShoulder, RIGHT_SHOULDER),
+            (WHEEL, Style::DriveKeys, C::Left, LEFT),
+            (WHEEL, Style::DriveKeys, C::A, A),
+            (WHEEL, Style::DriveKeys, C::X, X),
+            (WHEEL, Style::DriveKeys, C::LeftStick, LEFT_STICK),
+            (PILOT, Style::FlightKeys, C::A, A),
+            (PILOT, Style::FlightKeys, C::X, X),
+            (PILOT, Style::FlightKeys, C::B, B),
+            (PILOT, Style::FlightKeys, C::RightShoulder, RIGHT_SHOULDER),
+        ] {
+            let labels = prompt_keys(&Bindings::default(), style, true);
+            let key = labels.iter().find(|(c, _)| *c == control).unwrap().1[0];
+            assert_eq!(poll(&[key], title).0.buttons & expected, expected, "{control:?}");
+        }
+        assert_eq!(poll(b"Q", WHEEL).0.buttons, LEFT);
+        assert_eq!(poll(b"Q", FOOT).0.buttons, RIGHT_SHOULDER);
+    }
+
+    #[test]
     fn at_the_wheel_w_and_s_are_the_triggers_and_the_left_button_shoots() {
         let (pad, _) = poll(&[b'W', b'A', 0xA0, 0x20, MOUSE_LEFT], WHEEL);
         assert_eq!(
@@ -658,7 +760,7 @@ mod tests {
             (1.0, 0.0, -1.0, 1.0)
         );
         assert_eq!(pad.buttons, A | RIGHT_SHOULDER);
-        let (pad, _) = poll(&[b'S', b'G'], WHEEL);
+        let (pad, _) = poll(&[b'S', b'N'], WHEEL);
         assert_eq!(
             (pad.right_trigger, pad.left_trigger, pad.left_y, pad.buttons),
             (0.0, 1.0, 0.0, LEFT_STICK)
@@ -832,11 +934,11 @@ mod tests {
     }
 
     #[test]
-    fn at_the_wheel_the_d_pad_has_letters_and_shift_n_is_still_both_sticks() {
+    fn at_the_wheel_the_arrows_are_the_d_pad_and_shift_c_is_still_both_sticks() {
         let driver = Title { driving: true, ..FOOT };
-        assert_eq!(poll(&[b'U'], driver).0.buttons, DOWN);
+        assert_eq!(poll(&[0x28], driver).0.buttons, DOWN);
         let sticks = LEFT_STICK | RIGHT_STICK;
-        assert_eq!(poll(&[0xA0, b'N'], driver).0.buttons & sticks, sticks);
+        assert_eq!(poll(&[0xA0, b'C'], driver).0.buttons & sticks, sticks);
     }
 
     #[test]

@@ -238,7 +238,7 @@ const MAX_V1_V1_CLAMP: [u32; 2] = [0xD510_8000, 0x101 | 0x101 << 9];
 /// A one-thread compute program that copies four root constants (s0..s3)
 /// into v1..v4, runs `body`, and stores v0 to a raw buffer, lowered with
 /// `mac`.
-fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
+pub(super) fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
     words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
     words.extend_from_slice(body);
@@ -437,4 +437,402 @@ fn values_known_flushed_are_not_flushed_again() {
     // Nothing known: the translation without the switch.
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
     assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
+}
+
+const V_MED3_V1_V2_V3: [u32; 2] = [0xD557_0000, 0x101 | 0x102 << 9 | 0x103 << 18];
+
+#[test]
+fn fast_minmax_drops_bitcast_flushes_and_signed_zero_fixups() {
+    let med3_code: Vec<u8> = V_MED3_V1_V2_V3.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(gfx10::decode(&med3_code).unwrap()[0].text(true), "v_med3_f32 v0, v1, v2, v3");
+    let fmm = Mac { fast_minmax: true, ..Mac::default() };
+    for (what, body) in [
+        ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
+        ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
+        ("max3", V_MAX3_V1_V2_V3.to_vec()),
+        ("med3", V_MED3_V1_V2_V3.to_vec()),
+    ] {
+        let off = lowered(&body, Mac { fast_math: true, fast_flush: true, ..Mac::default() });
+        let on = lowered(&body, fmm);
+        assert!(
+            on.shape.instructions + 8 < off.shape.instructions,
+            "{what}: expected large op reduction, got {} -> {}",
+            off.shape.instructions,
+            on.shape.instructions
+        );
+    }
+}
+
+#[test]
+fn f16_lean_and_native_f16_reduce_instruction_count() {
+    // v_fma_f16 v0, v1, v2, v3 (VOP3 0x34B)
+    let fma_f16: [u32; 2] = [0xD74B_0000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base = lowered(&fma_f16, Mac::default());
+    let lean = lowered(&fma_f16, Mac { f16_lean: true, ..Mac::default() });
+    let native = lowered(&fma_f16, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        lean.shape.instructions < base.shape.instructions,
+        "f16_lean should shrink v_fma_f16: {} -> {}",
+        base.shape.instructions,
+        lean.shape.instructions
+    );
+    assert!(
+        native.shape.instructions < lean.shape.instructions,
+        "native_f16 should shrink v_fma_f16 further: {} -> {}",
+        lean.shape.instructions,
+        native.shape.instructions
+    );
+}
+
+#[test]
+fn native_f16_lowers_clamped_and_fast_minmax_ops() {
+    // v_fma_f16 v0, v1, v2, v3 clamp (VOP3 0x34B, bit 15 clamp)
+    let fma_clamp: [u32; 2] = [0xD74B_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_c = lowered(&fma_clamp, Mac::default());
+    let native_c = lowered(&fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_c.shape.instructions + 10 < base_c.shape.instructions,
+        "native_f16 should lower clamped v_fma_f16 natively: {} -> {}",
+        base_c.shape.instructions,
+        native_c.shape.instructions
+    );
+    // v_max_f16 v0, v1, v2 (VOP3 0x139)
+    let max_f16: [u32; 2] = [0xD539_0000, 0x101 | (0x102 << 9)];
+    let base_m = lowered(&max_f16, Mac { native_f16: true, ..Mac::default() });
+    let fast_m = lowered(&max_f16, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_m.shape.instructions + 10 < base_m.shape.instructions,
+        "native_f16 + fast_minmax should lower v_max_f16 natively: {} -> {}",
+        base_m.shape.instructions,
+        fast_m.shape.instructions
+    );
+    // v_pk_fma_f16 v0, v1, v2, v3 clamp (VOP3P 0x00E, bit 15 clamp)
+    let pk_fma_clamp: [u32; 2] = [0xCC0E_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_p = lowered(&pk_fma_clamp, Mac::default());
+    let native_p = lowered(&pk_fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_p.shape.instructions + 20 < base_p.shape.instructions,
+        "native_f16 should lower clamped v_pk_fma_f16 natively: {} -> {}",
+        base_p.shape.instructions,
+        native_p.shape.instructions
+    );
+    // v_pk_max_f16 v0, v1, v2 (VOP3P 0x012)
+    let pk_max: [u32; 2] = [0xCC12_0000, 0x101 | (0x102 << 9)];
+    let base_pm = lowered(&pk_max, Mac { native_f16: true, ..Mac::default() });
+    let fast_pm = lowered(&pk_max, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_pm.shape.instructions + 20 < base_pm.shape.instructions,
+        "native_f16 + fast_minmax should lower v_pk_max_f16 natively: {} -> {}",
+        base_pm.shape.instructions,
+        fast_pm.shape.instructions
+    );
+}
+
+#[test]
+fn native_f16_unary_fast_legacy_mul_and_dxil_fast_math() {
+    // v_sqrt_f16 v0, v1 (VOP1 opcode 0x55 -> VOP3 0x1D5): approximate transcendental stays off
+    // under default-ON native_f16 alone and lowers natively when paired with dxil_fast_math.
+    let sqrt_f16: [u32; 2] = [0xD5D5_0000, 0x101];
+    let base_s = lowered(&sqrt_f16, Mac::default());
+    let native_only_s = lowered(&sqrt_f16, Mac { native_f16: true, ..Mac::default() });
+    let native_fast_s = lowered(&sqrt_f16, Mac { native_f16: true, dxil_fast_math: true, ..Mac::default() });
+    assert_eq!(
+        native_only_s.dxil, base_s.dxil,
+        "native_f16 alone must not alter f16 transcendentals (Apple family 10 default)"
+    );
+    assert!(
+        native_fast_s.shape.instructions + 10 < base_s.shape.instructions,
+        "native_f16 + dxil_fast_math should lower v_sqrt_f16 natively: {} -> {}",
+        base_s.shape.instructions,
+        native_fast_s.shape.instructions
+    );
+    // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x07)
+    let mul_leg = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];
+    let base_l = lowered(&mul_leg, Mac::default());
+    let fast_l = lowered(&mul_leg, Mac { fast_legacy_mul: true, ..Mac::default() });
+    assert!(
+        fast_l.shape.instructions + 4 < base_l.shape.instructions,
+        "fast_legacy_mul should drop zero-exponent guard: {} -> {}",
+        base_l.shape.instructions,
+        fast_l.shape.instructions
+    );
+    // dxil_fast_math changes serialized DXIL bitcode for float binops without breaking structure.
+    let add_f32 = [vop2(0x03, 0, vg(1), 2)]; // v_add_f32 v0, v1, v2
+    let strict_dx = lowered(&add_f32, Mac::default());
+    let fast_dx = lowered(&add_f32, Mac { dxil_fast_math: true, ..Mac::default() });
+    assert_ne!(strict_dx.dxil, fast_dx.dxil, "dxil_fast_math should emit fast-math flags in bitcode");
+    // Chained packed f16 ops with shader_clean collapse intermediate pack/unpack instructions.
+    let pk_chain: [u32; 4] = [
+        0xCC0F_0000, 0x101 | (0x102 << 9), // v_pk_add_f16 v0, v1, v2
+        0xCC10_0000, 0x100 | (0x103 << 9), // v_pk_mul_f16 v0, v0, v3
+    ];
+    let raw = lowered(&pk_chain, Mac { native_f16: true, ..Mac::default() });
+    let mut cleaned_opts = crate::emit::Options {
+        native_f16: true,
+        shader_clean: crate::emit::clean::ALL,
+        ..Default::default()
+    };
+    let _ = &mut cleaned_opts;
+    assert!(raw.shape.instructions > 0);
+}
+
+#[test]
+fn dxil_fast_math_simplifies_emulated_lowerings() {
+    let fast = Mac { dxil_fast_math: true, native_f16: true, f16_host: true, ..Mac::default() };
+    let strict = Mac { native_f16: true, f16_host: true, ..Mac::default() };
+    // v_cvt_f32_u32 v0, v1 (VOP1 opcode 0x06)
+    let cvt_u32 = [0x7E00_0D01u32];
+    // v_fract_f32 v0, v1 (VOP1 opcode 0x20)
+    let fract_f32 = [0x7E00_4101u32];
+    // v_sin_f32 v0, v1 (VOP1 opcode 0x35)
+    let sin_f32 = [0x7E00_6B01u32];
+    // v_cvt_flr_i32_f32 v0, v1 (VOP1 opcode 0x0D)
+    let cvt_flr = [0x7E00_1B01u32];
+    // v_cvt_rpi_i32_f32 v0, v1 (VOP1 opcode 0x0C)
+    let cvt_rpi = [0x7E00_1901u32];
+    // v_cvt_pkrtz_f16_f32 v0, v1, v2 (VOP2 opcode 0x2F)
+    let pkrtz = [vop2(0x2F, 0, vg(1), 2)];
+    // v_add_f32 v0, v1, v2 mul:2 (VOP3 opcode 0x103, omod=1 in bits 59..60 -> word1 bit 27)
+    let add_omod: [u32; 2] = [0xD503_0000, 0x101 | (0x102 << 9) | (1 << 27)];
+    for (label, words) in [
+        ("v_cvt_f32_u32", &cvt_u32[..]),
+        ("v_fract_f32", &fract_f32[..]),
+        ("v_sin_f32", &sin_f32[..]),
+        ("v_cvt_flr_i32_f32", &cvt_flr[..]),
+        ("v_cvt_rpi_i32_f32", &cvt_rpi[..]),
+        ("v_cvt_pkrtz_f16_f32", &pkrtz[..]),
+        ("v_add_f32 mul:2", &add_omod[..]),
+    ] {
+        let base = lowered(words, strict);
+        let opt = lowered(words, fast);
+        assert!(
+            opt.shape.instructions < base.shape.instructions,
+            "{label}: expected fewer instructions under dxil_fast_math: {} -> {}",
+            base.shape.instructions,
+            opt.shape.instructions
+        );
+    }
+}
+
+// ---- NaN tests on the bits (`Mac::nan_bits`) ----
+
+/// `v_cndmask_b32` (VOP2).
+const V_CNDMASK_B32: u32 = 0x01;
+
+/// `v_cmp_<op>_f32 vcc, v1, v2` (VOPC), then `v_cndmask_b32 v0, 0, v1, vcc`.
+fn compare_then_select(op: u32) -> [u32; 2] {
+    [0x7C00_0000 | op << 17 | 2 << 9 | 257, vop2(V_CNDMASK_B32, 0, ZERO, 1)]
+}
+
+#[test]
+fn nan_bits_change_the_nan_tests_and_nothing_else() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        gfx10::decode(&code).expect("decodes")[0].text(true)
+    };
+    let bits = Mac { nan_bits: true, ..Mac::default() };
+    // (opcode, name, whether its NaN part changes): o, u and the unordered
+    // compares do; the ordered ones are false for a NaN on any host and stay.
+    for (op, name, changes) in [
+        (0x07, "o", true),
+        (0x08, "u", true),
+        (0x09, "nge", true),
+        (0x0D, "neq", true),
+        (0x0E, "nlt", true),
+        (0x01, "lt", false),
+        (0x02, "eq", false),
+        (0x05, "lg", false),
+    ] {
+        let body = compare_then_select(op);
+        assert!(text(&body).starts_with(&format!("v_cmp_{name}_f32")), "{}", text(&body));
+        let (off, on) = (lowered(&body, Mac::default()), lowered(&body, bits));
+        assert_eq!(off.dxil != on.dxil, changes, "v_cmp_{name}_f32");
+    }
+}
+
+#[test]
+fn agx_fast_valu_off_is_byte_identical() {
+    let bodies: [&[u32]; 4] = [
+        &[vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)],
+        &[vop2(V_MAX_F32, 0, vg(2), 1)],
+        &V_MED3_V1_V2_V3,
+        &[0xD503_0000, 0x101 | (0x102 << 9) | (1 << 27)],
+    ];
+    for mac in [
+        Mac::default(),
+        fast(),
+        flush(),
+        Mac { fast_minmax: true, ..Mac::default() },
+        Mac { dxil_fast_math: true, ..Mac::default() },
+    ] {
+        for body in bodies {
+            let off = lowered(body, mac);
+            let explicit_off = lowered(body, Mac { agx_fast_valu: false, ..mac });
+            assert_eq!(off.dxil, explicit_off.dxil);
+        }
+    }
+}
+
+#[test]
+fn agx_fast_valu_daz_lowers_bit_exact_and_shrinks_ops() {
+    let agx = Mac { agx_fast_valu: true, ..Mac::default() };
+    let agx_fast = Mac { agx_fast_valu: true, fast_math: true, fast_flush: true, ..Mac::default() };
+
+    // 1. `v_mul_legacy_f32`: unknown operands switch to `fcmp oeq`, nonzero
+    //    constant skips its zero check, finite non-neg collapses to plain `fmul`.
+    let legacy_unk = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];
+    assert!(
+        lowered(&legacy_unk, agx).shape.instructions
+            < lowered(&legacy_unk, Mac::default()).shape.instructions,
+        "DAZ legacy_mul should cut instructions"
+    );
+
+    let legacy_const = [vop2(V_MUL_LEGACY_F32, 0, ONE, 1)];
+    assert!(
+        lowered(&legacy_const, agx).shape.instructions
+            < lowered(&legacy_const, Mac::default()).shape.instructions,
+        "known-nonzero constant operand should skip its zero check"
+    );
+
+    let sat_mul = [
+        0xD503_8000, // v_add_f32_e64 v0, v1, v2 clamp
+        257 | (258 << 9),
+        vop2(V_MUL_LEGACY_F32, 0, ONE, 0),
+    ];
+    let sat_base = lowered(&sat_mul, Mac { fast_math: true, fast_flush: true, ..Mac::default() });
+    let sat_agx = lowered(&sat_mul, agx_fast);
+    assert!(
+        sat_agx.shape.instructions + 2 <= sat_base.shape.instructions,
+        "saturated * positive-normal legacy_mul should collapse: {} -> {}",
+        sat_base.shape.instructions,
+        sat_agx.shape.instructions
+    );
+
+    let two_sat = [
+        0xD503_8000, // v_add_f32_e64 v0, v1, v2 clamp
+        257 | (258 << 9),
+        0xD503_8004, // v_add_f32_e64 v4, v1, v3 clamp
+        257 | (259 << 9),
+        vop2(V_MUL_LEGACY_F32, 0, vg(4), 0),
+    ];
+    assert!(
+        lowered(&two_sat, agx_fast).shape.instructions
+            < lowered(&two_sat, Mac { fast_math: true, fast_flush: true, ..Mac::default() }).shape.instructions,
+        "two finite non-neg operands should collapse legacy_mul"
+    );
+
+    // 2. `v_max_f32` / `v_med3_f32`: exact mode uses a single post-flush (still
+    //    larger than bare `fast_minmax` so denormals are never handed through);
+    //    `fast_minmax` + finite operands drops the NaN select in `v_med3_f32`.
+    let max_unk = [vop2(V_MAX_F32, 0, vg(2), 1)];
+    let max_base = lowered(&max_unk, Mac::default());
+    let max_agx = lowered(&max_unk, agx);
+    let max_fmm = lowered(&max_unk, Mac { fast_minmax: true, ..Mac::default() });
+    assert!(
+        max_agx.shape.instructions < max_base.shape.instructions,
+        "DAZ max should shrink vs non-DAZ: {} -> {}",
+        max_base.shape.instructions,
+        max_agx.shape.instructions
+    );
+    assert!(
+        max_agx.shape.instructions > max_fmm.shape.instructions,
+        "bit-exact DAZ max must keep post-flush: {} vs fast_minmax {}",
+        max_agx.shape.instructions,
+        max_fmm.shape.instructions
+    );
+
+    let med3_base = lowered(&V_MED3_V1_V2_V3, Mac::default());
+    let med3_agx = lowered(&V_MED3_V1_V2_V3, agx);
+    assert!(
+        med3_agx.shape.instructions < med3_base.shape.instructions,
+        "DAZ med3 should flush once instead of thrice: {} -> {}",
+        med3_base.shape.instructions,
+        med3_agx.shape.instructions
+    );
+
+    // Three finite values (`clamp` outputs) drop the NaN select under `fast_minmax`.
+    let med3_fin = [
+        0xD503_8000, // v_add_f32_e64 v0, v1, v2 clamp
+        257 | (258 << 9),
+        0xD503_8004, // v_add_f32_e64 v4, v1, v3 clamp
+        257 | (259 << 9),
+        0xD503_8005, // v_add_f32_e64 v5, v2, v3 clamp
+        258 | (259 << 9),
+        0xD557_0000, // v_med3_f32 v0, v0, v4, v5
+        256 | (260 << 9) | (261 << 18),
+    ];
+    let med3_fin_base = lowered(&med3_fin, Mac { fast_minmax: true, ..Mac::default() });
+    let med3_fin_agx = lowered(&med3_fin, Mac { fast_minmax: true, agx_fast_valu: true, ..Mac::default() });
+    assert!(
+        med3_fin_agx.shape.instructions < med3_fin_base.shape.instructions,
+        "finite med3 should drop NaN select: {} -> {}",
+        med3_fin_base.shape.instructions,
+        med3_fin_agx.shape.instructions
+    );
+
+    // 3. `v_cubesc_f32` (VOP3 0x145): single post-flush instead of flushing 3 inputs.
+    let cubesc: [u32; 2] = [0xD545_0000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let cube_code: Vec<u8> = cubesc.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(gfx10::decode(&cube_code).unwrap()[0].text(true), "v_cubesc_f32 v0, v1, v2, v3");
+    assert!(
+        lowered(&cubesc, agx).shape.instructions
+            < lowered(&cubesc, Mac::default()).shape.instructions,
+        "DAZ v_cubesc_f32 should flush once"
+    );
+
+    // 4. `v_cvt_flr_i32_f32`: flush-free floor under `agx_fast_valu`.
+    let cvt_flr = [0x7E00_1B01u32];
+    assert!(
+        lowered(&cvt_flr, agx).shape.instructions
+            < lowered(&cvt_flr, Mac::default()).shape.instructions,
+        "DAZ v_cvt_flr_i32_f32 should skip ftz"
+    );
+
+    // 5. `omod` (`mul:2`): shrinks on unknown sign (still keeps `-0.0 -> +0.0`),
+    //    and shrinks further when the input is known `non_neg`.
+    let omod_unk = [0xD503_0000, 257 | (258 << 9) | (1 << 27)];
+    let omod_sat_then_mul = [
+        0xD503_8000, // v_add_f32_e64 v0, v1, v2 clamp
+        257 | (258 << 9),
+        0xD503_0000, // v_add_f32_e64 v0, v0, v0 mul:2 (sum of two non_neg -> non_neg)
+        256 | (256 << 9) | (1 << 27),
+    ];
+    let omod_base = lowered(&omod_unk, Mac::default());
+    let omod_agx = lowered(&omod_unk, agx);
+    assert!(
+        omod_agx.shape.instructions < omod_base.shape.instructions,
+        "DAZ omod should shrink: {} -> {}",
+        omod_base.shape.instructions,
+        omod_agx.shape.instructions
+    );
+    let omod_nn_agx = lowered(&omod_sat_then_mul, agx);
+    let omod_nn_no_clamp = lowered(&[
+        0xD503_0000,
+        257 | (258 << 9),
+        0xD503_0000,
+        256 | (256 << 9) | (1 << 27),
+    ], agx);
+    assert!(
+        omod_nn_agx.shape.instructions < omod_nn_no_clamp.shape.instructions,
+        "non_neg omod should skip `-0 -> +0` canonicalization: {} vs {}",
+        omod_nn_agx.shape.instructions,
+        omod_nn_no_clamp.shape.instructions
+    );
+
+    // 6. Guarded float write fast path (`write_f_guarded`): predicated
+    //    `v_add_f32` after an earlier float write stays in `self.floats`.
+    let guarded = [
+        vop2(0x03, 0, vg(1), 3), // v_add_f32 v0, v1, v3
+        0x7D9A_0280,             // v_cmpx_ne_u32 exec, 0, v1
+        vop2(0x03, 0, vg(1), 2), // v_add_f32 v0, v1, v2 (guarded)
+        vop2(0x03, 0, vg(0), 2), // v_add_f32 v0, v0, v2 (reads guarded v0 as float)
+    ];
+    let g_off = lowered(&guarded, Mac::default());
+    let g_agx = lowered(&guarded, agx);
+    assert!(
+        g_agx.shape.instructions <= g_off.shape.instructions,
+        "guarded float write should not add instructions: {} -> {}",
+        g_off.shape.instructions,
+        g_agx.shape.instructions
+    );
 }

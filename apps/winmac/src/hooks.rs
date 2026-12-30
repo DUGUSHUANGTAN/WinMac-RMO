@@ -105,6 +105,7 @@ static SCALE_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SCALE_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 // The getter as it was, then its answer in xmm0 times the scale.
+#[cfg(target_arch = "x86_64")]
 macro_rules! density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
         #[unsafe(naked)]
@@ -124,11 +125,85 @@ macro_rules! density_hook {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_active_hook, ORIG_CROWD_ACTIVE, SCALE_CROWD_ACTIVE);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_hook, ORIG_CROWD, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_places_hook, ORIG_CROWD_PLACES, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_hook, ORIG_TRAFFIC, SCALE_TRAFFIC);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_parked_hook, ORIG_TRAFFIC_PARKED, SCALE_TRAFFIC);
+
+#[cfg(target_arch = "x86_64")]
+fn density_hook_addrs() -> [usize; 5] {
+    [
+        crowd_active_hook as *const () as usize,
+        crowd_hook as *const () as usize,
+        crowd_places_hook as *const () as usize,
+        traffic_hook as *const () as usize,
+        traffic_parked_hook as *const () as usize,
+    ]
+}
+
+/// On `arm64ec`, emit 5 tiny x86-64 stubs into executable memory so x86-64
+/// title callers scale `xmm0` without needing x86-64 `#[unsafe(naked)]`.
+#[cfg(not(target_arch = "x86_64"))]
+fn density_hook_addrs() -> [usize; 5] {
+    use std::sync::OnceLock;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+    }
+
+    const STRIDE: usize = 64;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let pairs: [(&AtomicUsize, &std::sync::atomic::AtomicU32); 5] = [
+            (&ORIG_CROWD_ACTIVE, &SCALE_CROWD_ACTIVE),
+            (&ORIG_CROWD, &SCALE_CROWD),
+            (&ORIG_CROWD_PLACES, &SCALE_CROWD),
+            (&ORIG_TRAFFIC, &SCALE_TRAFFIC),
+            (&ORIG_TRAFFIC_PARKED, &SCALE_TRAFFIC),
+        ];
+        let size = pairs.len() * STRIDE;
+        // SAFETY: allocates a private slab for 5 64-byte x86-64 stubs.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for density hook stubs");
+            for (i, &(orig, scale)) in pairs.iter().enumerate() {
+                let mut stub = [0xCCu8; STRIDE];
+                // pushfq; sub rsp, 0x20
+                stub[0..5].copy_from_slice(&[0x9C, 0x48, 0x83, 0xEC, 0x20]);
+                // mov rax, imm64(&orig); call qword ptr [rax]
+                stub[5..7].copy_from_slice(&[0x48, 0xB8]);
+                stub[7..15].copy_from_slice(&((orig as *const AtomicUsize) as u64).to_le_bytes());
+                stub[15..17].copy_from_slice(&[0xFF, 0x10]);
+                // mov rax, imm64(&scale); mulss xmm0, dword ptr [rax]
+                stub[17..19].copy_from_slice(&[0x48, 0xB8]);
+                stub[19..27].copy_from_slice(
+                    &((scale as *const std::sync::atomic::AtomicU32) as u64).to_le_bytes(),
+                );
+                stub[27..31].copy_from_slice(&[0xF3, 0x0F, 0x59, 0x00]);
+                // add rsp, 0x20; popfq; ret
+                stub[31..37].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(i * STRIDE), STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    [base, base + STRIDE, base + 2 * STRIDE, base + 3 * STRIDE, base + 4 * STRIDE]
+}
 
 type TitleHook<'a> = (&'a str, &'a winmac_game::hooks::Function, usize, &'a AtomicUsize);
 
@@ -175,14 +250,15 @@ pub fn population(base: usize) {
         tracing::warn!("hook: none in the table (the density getters): WINMAC_CROWD_DENSITY and WINMAC_TRAFFIC_DENSITY do nothing");
         return;
     };
+    let [h_crowd_active, h_crowd, h_crowd_places, h_traffic, h_traffic_parked] = density_hook_addrs();
     let crowd: [TitleHook; 3] = [
-        ("the crowd's active share", &p.crowd_active, crowd_active_hook as *const () as usize, &ORIG_CROWD_ACTIVE),
-        ("the crowd density", &p.crowd, crowd_hook as *const () as usize, &ORIG_CROWD),
-        ("the crowd density at set places", &p.crowd_places, crowd_places_hook as *const () as usize, &ORIG_CROWD_PLACES),
+        ("the crowd's active share", &p.crowd_active, h_crowd_active, &ORIG_CROWD_ACTIVE),
+        ("the crowd density", &p.crowd, h_crowd, &ORIG_CROWD),
+        ("the crowd density at set places", &p.crowd_places, h_crowd_places, &ORIG_CROWD_PLACES),
     ];
     let traffic: [TitleHook; 2] = [
-        ("the traffic density", &p.traffic, traffic_hook as *const () as usize, &ORIG_TRAFFIC),
-        ("the parked traffic density", &p.traffic_parked, traffic_parked_hook as *const () as usize, &ORIG_TRAFFIC_PARKED),
+        ("the traffic density", &p.traffic, h_traffic, &ORIG_TRAFFIC),
+        ("the parked traffic density", &p.traffic_parked, h_traffic_parked, &ORIG_TRAFFIC_PARKED),
     ];
     let crowd_ok = crowd_asked && group_matches(base, &crowd) && place_group(base, &crowd);
     let traffic_ok = traffic_asked && group_matches(base, &traffic) && place_group(base, &traffic);
@@ -200,11 +276,11 @@ pub fn population(base: usize) {
     );
 }
 
-/// `WINMAC_DRAW_SCALE`: holds the title's world detail distance scale at the title's own value times the
-/// switch (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
+/// `WINMAC_DRAW_SCALE` and F10's "Object detail distance": holds the title's world detail distance scale at the
+/// title's own value times the one asked for (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
 /// it, and only where that code is what the table names; no title code is changed. Call before the title runs.
 pub fn draw_scale(base: usize) {
-    let Some(scale) = winmac_hle::population::draw_scale() else { return };
+    let scale = winmac_hle::population::draw_scale().unwrap_or(1.0);
     let Some(store) = winmac_game::hooks::hooks().detail_scale.as_ref() else {
         tracing::warn!("hook: none in the table (the world detail scale): WINMAC_DRAW_SCALE does nothing");
         return;
@@ -217,24 +293,37 @@ pub fn draw_scale(base: usize) {
     };
     // SAFETY: the f32 global the title's own start-up code stores, in the image mapped for the process's life.
     unsafe { winmac_hle::population::hold_detail(base + at, scale) };
-    println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
+    println!("draw distance  the world detail scale starts at {scale} of the title's own (WINMAC_DRAW_SCALE; F10 changes it)");
 }
 
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
 
-// Restrict experiments to the interval between balanced and the title's quality scale.
+// Up to the title's quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
+// Half size is FSR 4's Performance ratio (FSR 4 Lite's GPU check passes 960x544 -> 1920x1080). 44% is for a finer
+// output: 1008x624 -> 2304x1440, about the pixels Balanced renders at 1728x1080.
 fn render_percent(mode: &str) -> Option<i32> {
     match mode.trim() {
         "balanced" => Some(58),
-        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (58..=66).contains(p)),
+        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (44..=66).contains(p)),
     }
 }
 
 // Round each dimension to the title's 16-pixel grid.
 fn scaled_side(output: i32, percent: i32) -> i32 {
     (((i64::from(output) * i64::from(percent) + 800) / 1600) * 16) as i32
+}
+
+// The height: on the same grid, but never a multiple of 64. The Series X profile's two sizes with such a height went wrong
+// (black skin at 1536x960, coloured water at 1332x832; `winmac_loader::upscaler`); not seen on this profile, not risked.
+fn scaled_height(output: i32, percent: i32) -> i32 {
+    let near = scaled_side(output, percent);
+    if near % 64 != 0 {
+        return near;
+    }
+    let asked = i64::from(output) * i64::from(percent);
+    if asked >= i64::from(near) * 100 { near + 16 } else { near - 16 }
 }
 
 extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32, x: i32, y: i32) -> i32 {
@@ -246,7 +335,18 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
         return result;
     }
     let Some(&percent) = RENDER_PERCENT.get() else { return result };
-    let (w, h) = (scaled_side(x, percent), scaled_side(y, percent));
+    let base = RESIZE_BASE.load(Ordering::Acquire);
+    let percent = if base != 0 && (x, y) == (1920, 1080) {
+        let allocating = width as usize == base + TARGET_WIDTH && height as usize == base + TARGET_WIDTH + 4;
+        winmac_gpu::frame_budget::balanced_size(allocating, || {
+            // SAFETY: `resize_matches` checked this whole function: it sets the title's resize flag and returns.
+            let request: extern "system" fn() = unsafe { std::mem::transmute(base + REQUEST_RESIZE) };
+            request();
+        })
+    } else {
+        percent
+    };
+    let (w, h) = (scaled_side(x, percent), scaled_height(y, percent));
     // SAFETY: the verified function writes these two output dimensions and returns the height.
     unsafe {
         if result != height.read() || w > width.read() || h > result {
@@ -258,27 +358,792 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     h
 }
 
-pub fn render_mode(base: usize, hash: &str) {
+// The title lays its render targets out again at every size change. For each target it finds the
+// later targets that share a memory page with it by comparing every pair of page lists: about
+// 320 ms of one switch on M5 Pro. `overlaps` answers the same question from an index of the pages.
+// Measured on Apple family 10 (M5 Pro) only.
+const OVERLAP_LOOP: usize = 0x247_41f2;
+const OVERLAP_DONE: usize = 0x247_42b5;
+// The loop as the supported build has it, from the detour to the code that takes its answer.
+const OVERLAP_CODE: [u8; 231] = [
+    0x48, 0x8d, 0x0c, 0x40, 0x48, 0x8d, 0x70, 0x01, 0x49, 0x8d, 0x0c, 0xcf, 0x48, 0x89, 0x4d, 0x08, 0x4c, 0x39,
+    0xee, 0x0f, 0x83, 0xaa, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x41, 0x08, 0x41, 0x81, 0xf8, 0x00, 0x00, 0x01, 0x00,
+    0x0f, 0x82, 0x99, 0x00, 0x00, 0x00, 0x41, 0xc1, 0xe8, 0x10, 0x49, 0x89, 0xf1, 0x4f, 0x8d, 0x14, 0x49, 0x47,
+    0x8b, 0x5c, 0xd7, 0x08, 0x41, 0x81, 0xfb, 0x00, 0x00, 0x01, 0x00, 0x72, 0x74, 0x4f, 0x8d, 0x14, 0xd7, 0x41,
+    0xc1, 0xeb, 0x10, 0x31, 0xdb, 0x45, 0x31, 0xff, 0x41, 0xf6, 0xc7, 0x01, 0x75, 0x32, 0x48, 0x8b, 0x4d, 0x10,
+    0x48, 0x8b, 0x3c, 0xc1, 0x4e, 0x8b, 0x2c, 0xc9, 0x4c, 0x8b, 0x24, 0xdf, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x4d,
+    0x3b, 0x64, 0xfd, 0xf8, 0x44, 0x89, 0xf9, 0x41, 0x0f, 0x94, 0xc7, 0x41, 0x08, 0xcf, 0x4c, 0x39, 0xdf, 0x73,
+    0x09, 0x48, 0xff, 0xc7, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0xe3, 0x48, 0xff, 0xc3, 0x4c, 0x39, 0xc3, 0x73, 0x06,
+    0x41, 0xf6, 0xc7, 0x01, 0x74, 0xba, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0x13, 0x49, 0x8b, 0x0a, 0x4c, 0x8b, 0x5d,
+    0x18, 0x41, 0x89, 0xd2, 0xff, 0xc2, 0x48, 0x8b, 0x09, 0x4b, 0x89, 0x0c, 0xd3, 0x4c, 0x8b, 0x6d, 0xf8, 0x4c,
+    0x8b, 0x7d, 0x00, 0x49, 0xff, 0xc1, 0x4d, 0x39, 0xe9, 0x0f, 0x82, 0x6e, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x45,
+    0x08, 0x48, 0x8b, 0x00, 0x48, 0x8b, 0x08, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b, 0x45, 0x18, 0xe8, 0x64, 0xaf,
+    0xff, 0xfe, 0x48, 0x83, 0xc4, 0x20, 0x4c, 0x39, 0xee, 0x0f, 0x85, 0x94, 0xfe, 0xff, 0xff,
+];
+static OVERLAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static OVERLAP_RESUME: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // The pages of one layout: who asked (entries, lists, count) and each page's targets in order.
+    static PAGES: std::cell::RefCell<((usize, usize, usize), std::collections::HashMap<u64, Vec<u32>>)> =
+        std::cell::RefCell::new(((0, 0, 0), std::collections::HashMap::new()));
+}
+
+/// Appends to `out[count..]` the object of every entry after `i` that has a page of entry `i`'s, in
+/// the entries' order, as the title's loop does: the new count.
+///
+/// # Safety
+/// `entries` has `n` 24-byte entries (a pointer to the object's pointer, and the number of pages in
+/// the high half of the 32 bits at +8); `lists[k]` has entry `k`'s pages; `out` has room for `n`.
+unsafe extern "system" fn overlaps(entries: *const [u64; 3], lists: *const *const u64, n: usize, i: usize, out: *mut u64, count: u32) -> u32 {
+    // SAFETY: by contract, for every read below.
+    let pages = |k: usize| unsafe {
+        let len = ((*entries.add(k))[1] as u32 >> 16) as usize;
+        std::slice::from_raw_parts(*lists.add(k), len)
+    };
+    let mine = pages(i);
+    if i + 1 >= n || mine.is_empty() {
+        return count;
+    }
+    PAGES.with_borrow_mut(|(key, index)| {
+        let now = (entries as usize, lists as usize, n);
+        if i == 0 || *key != now {
+            *key = now;
+            index.clear();
+            for k in 0..n {
+                for &page in pages(k) {
+                    index.entry(page).or_default().push(k as u32);
+                }
+            }
+        }
+        let mut later: Vec<u32> = mine.iter().filter_map(|p| index.get(p)).flatten().copied().filter(|&k| k as usize > i).collect();
+        later.sort_unstable();
+        later.dedup();
+        let mut count = count;
+        for k in later {
+            // SAFETY: by contract: the entry's first field points at the object's pointer.
+            unsafe { *out.add(count as usize) = *((*entries.add(k as usize))[0] as *const u64) };
+            count += 1;
+        }
+        count
+    })
+}
+
+// Entered in place of the loop's first two instructions, in the title's frame: rax is the entry,
+// r13 the count, r15 the entries, edx the answers so far, [rbp+0x10] the lists, [rbp+0x18] the answers.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn overlap_hook() {
+    core::arch::naked_asm!(
+        "lea rcx, [rax + 2*rax]",
+        "lea rsi, [rax + 1]",
+        "lea rcx, [r15 + 8*rcx]",
+        "mov [rbp + 8], rcx",
+        "sub rsp, 0x30",
+        "mov [rsp + 0x28], rdx",
+        "mov rcx, r15",
+        "mov r8, r13",
+        "mov r9, rax",
+        "mov rax, [rbp + 0x18]",
+        "mov [rsp + 0x20], rax",
+        "mov rdx, [rbp + 0x10]",
+        "call {overlaps}",
+        "add rsp, 0x30",
+        "mov edx, eax",
+        "jmp qword ptr [rip + {resume}]",
+        overlaps = sym overlaps,
+        resume = sym OVERLAP_RESUME,
+    )
+}
+
+// The hook is x86-64 code entered from the title's own: under ARM64EC it is left out and the title's
+// loop runs as it is.
+#[cfg(not(target_arch = "x86_64"))]
+fn install_overlaps(_base: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn install_overlaps(base: usize) -> bool {
+    // SAFETY: `resize_matches` checked that the image reaches past this code.
+    if unsafe { std::slice::from_raw_parts((base + OVERLAP_LOOP) as *const u8, OVERLAP_CODE.len()) } != OVERLAP_CODE {
+        return false;
+    }
+    OVERLAP_RESUME.store(base + OVERLAP_DONE, Ordering::Release);
+    // SAFETY: the two displaced instructions are whole, hold no branch and only their start is branched to;
+    // the hook leaves every register the code at `OVERLAP_DONE` reads as the loop does. No title code runs yet.
+    unsafe { winmac_loader::detour(base + OVERLAP_LOOP, &OVERLAP_CODE[..8], &[], overlap_hook as *const () as usize, &OVERLAP_ORIGINAL) }.is_ok()
+}
+
+static RESIZE_BASE: AtomicUsize = AtomicUsize::new(0);
+const REQUEST_RESIZE: usize = 0x247_3670;
+const TARGET_WIDTH: usize = 0x99F_ECF8;
+
+// The supported build passes the addresses of its global width and height
+// only when allocating targets. Check both RIP-relative references and the
+// entire request method before allowing the balanced hook to change tiers.
+fn resize_matches(base: usize, image_size: usize) -> bool {
+    if image_size < TARGET_WIDTH + 8 {
+        return false;
+    }
+    let matches = |rva: usize, bytes: &[u8]| {
+        // SAFETY: both code ranges are below the checked globals in the mapped image.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes }
+    };
+    matches(REQUEST_RESIZE, &[0xc6, 0x05, 0xa9, 0xad, 0x16, 0x05, 0x01, 0xc3])
+        && matches(0x1DE_40DD, &[
+            0x48, 0x8d, 0x0d, 0x14, 0xac, 0xc1, 0x07, 0x99, 0x41, 0xf7, 0xf8,
+            0x48, 0x8d, 0x15, 0x0d, 0xac, 0xc1, 0x07,
+        ])
+}
+
+pub fn render_mode(base: usize, image_size: usize) {
     let Ok(mode) = std::env::var("WINMAC_UPSCALER_MODE") else { return };
     if matches!(mode.trim(), "" | "quality") {
         return;
     }
     let Some(percent) = render_percent(&mode) else {
-        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 58% through 66%, keeping the title's size");
+        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 44% through 66%, keeping the title's size");
         return;
     };
-    if hash != "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
-        tracing::warn!("render scale override unavailable for this title build");
-        return;
-    }
     let size = winmac_game::hooks::Function {
         rva: 0x28E_F680,
         entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
         rip_relative: &[],
     };
     let group = [("render size", &size, scaled_size as *const () as usize, &RENDER_SIZE)];
-    if group_matches(base, &group) && RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+    if !group_matches(base, &group) {
+        tracing::warn!("render scale override unavailable for this title build");
+        return;
+    }
+    if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+        if percent == 58 && winmac_gpu::frame_budget::adaptive() {
+            if resize_matches(base, image_size) {
+                if std::env::var("WINMAC_FRAME_BUDGET_OVERLAPS").as_deref() != Ok("0") {
+                    tracing::info!(placed = install_overlaps(base), "render target overlap index");
+                }
+                RESIZE_BASE.store(base, Ordering::Release);
+            } else {
+                tracing::warn!("adaptive resize unavailable for this title build, keeping balanced");
+            }
+        }
         tracing::info!("WINMAC_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
+    }
+}
+
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe {
+        std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire))
+    }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe {
+            winmac_hle::firstperson::selecting(
+                (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32,
+            )
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+fn first_person_select_addr() -> usize {
+    first_person_select as *const () as usize
+}
+
+/// Encodes a register-, XMM-, and flag-preserving x86-64 detour stub that calls
+/// `selecting` and tail-jumps to `*original_slot` via a reserved stack slot.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn encode_first_person_stub(selecting: usize, original_slot: usize) -> Vec<u8> {
+    let mut c = Vec::with_capacity(128);
+    // Reserve jump-target slot above saved flags/registers (does not modify flags),
+    // then push flags + volatile GPRs. 9 pushes (72 B) from rsp % 16 == 8 -> 0 mod 16.
+    c.extend([
+        0x50, // push rax (reserved target slot)
+        0x9C, // pushfq
+        0x50, 0x51, 0x52, // push rax, rcx, rdx
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+    ]);
+    // 0x20 Win64 shadow space + 6 * 16 B for xmm0..xmm5 (keeps rsp % 16 == 0).
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x11, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups [rsp+..], xmmN
+    }
+    c.extend([0x48, 0xB8]); // mov rax, imm64(selecting)
+    c.extend((selecting as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x10, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00]); // add rsp, 0x80
+    // Load *original_slot into the reserved target slot at [rsp + 0x40] (above r11..rax + rflags).
+    c.extend([0x48, 0xB8]); // mov rax, imm64(original_slot)
+    c.extend((original_slot as u64).to_le_bytes());
+    c.extend([0x48, 0x8B, 0x00]); // mov rax, [rax]
+    c.extend([0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp + 0x40], rax
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+        0x5A, 0x59, 0x58, // pop rdx, rcx, rax
+        0x9D, // popfq
+        0xC3, // ret (pops *original_slot into rip, preserving all regs and flags)
+    ]);
+    c
+}
+
+/// On `arm64ec`, emit the x86-64 camera-selector stub into executable memory so
+/// the emulated x86-64 title preserves all registers/XMM/flags across `first_person_selecting`.
+#[cfg(not(target_arch = "x86_64"))]
+fn first_person_select_addr() -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut core::ffi::c_void, base: *const core::ffi::c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+
+    static STUB: OnceLock<usize> = OnceLock::new();
+    *STUB.get_or_init(|| {
+        let code = encode_first_person_stub(
+            first_person_selecting as *const () as usize,
+            (&FIRST_PERSON_SELECT as *const AtomicUsize) as usize,
+        );
+        // SAFETY: allocates a private executable page for the camera-selector stub.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for first_person_select stub");
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let mut old = 0;
+            VirtualProtect(mem.cast(), 4096, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), mem.cast(), code.len());
+            mem as usize
+        }
+    })
+}
+
+/// Detours the title's camera selector in the image at `base`, enabling the
+/// `first_person` option (F10 menu or F7) and the first-person FOV hook.
+pub fn first_person(base: usize) {
+    let Some(p) = winmac_game::hooks::hooks().first_person.as_ref() else {
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        return;
+    };
+    let f = &p.select;
+    // SAFETY: the image is mapped at `base`; verify entry bytes before detouring.
+    if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+        tracing::warn!("hook: camera selector at title+{:#x} does not match expected bytes", f.rva);
+        return;
+    }
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    // SAFETY: verified entry bytes, idle image, hook preserves all registers and stack.
+    match unsafe {
+        winmac_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            first_person_select_addr(),
+            &FIRST_PERSON_SELECT,
+        )
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle image as the selector above, whose bytes matched.
+            unsafe { crate::first_person_fov::install(base) };
+        }
+        Err(e) => tracing::warn!(
+            "hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing",
+            f.rva
+        ),
+    }
+}
+
+/// Leaves out the darker vignette when aiming or moving fast when `aim_vignette`
+/// is off (`WINMAC_AIM_VIGNETTE=0` or F10 `settings.ini`).
+pub fn aim_vignette(base: usize) {
+    use winmac_hle::settings::options::ScreenEffect;
+    if winmac_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = winmac_game::hooks::hooks().aim_vignette.as_ref() else {
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the image is mapped at `base`; verify bytes before writing.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!("hook: aim vignette not left out: title+{rva:#x} bytes differ");
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    let ok = winmac_loader::patch_code(base as u64, aim as u32, &jne(a), &jmp(a))
+        && (winmac_loader::patch_code(base as u64, fast as u32, &jne(f), &jmp(f)) || {
+            winmac_loader::patch_code(base as u64, aim as u32, &jmp(a), &jne(a));
+            false
+        });
+    if ok {
+        tracing::info!("hook: aim and speed vignette left out (title+{aim:#x}, title+{fast:#x})");
+    } else {
+        tracing::warn!("hook: aim and speed vignette patch failed");
+    }
+}
+
+/// What a title quality switch writes into the title's settings block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleValue {
+    /// A one-byte flag.
+    Flag(bool),
+    /// A 32-bit value, written as given.
+    Exact(u32),
+    /// A quality level (0 low to 3 ultra) raised to at least this, never lowered.
+    AtLeast(u32),
+}
+
+/// A switch that is set: the field's offset in the block and what goes there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TitleField {
+    switch: &'static str,
+    at: usize,
+    value: TitleValue,
+}
+
+/// How a title quality switch's value is read.
+#[derive(Debug, Clone, Copy)]
+enum TitleKind {
+    /// 0 to 30, written as given.
+    Gamma,
+    /// A level 0 to 3, only raised.
+    Level,
+    /// 0 or 1.
+    Flag,
+}
+
+/// The size of the title's settings block.
+const SETTINGS_BLOCK: usize = 0x6F8;
+
+/// The title quality switches: each names one field of the settings block the title is about to
+/// make current (the supported build's offsets, as an earlier GPL-3.0-or-later project maps the
+/// block; see NOTICE). The sun's and the lamps' shadow maps and ray-traced sun shadows have no
+/// switch: raised above Series S's values they stop the start at the title's check of its
+/// render-target pool.
+///
+/// Series S has 15 for the gamma, 1 for the water's waves, the lighting and the parallax
+/// occlusion, and 0 or off for the rest.
+const TITLE_SWITCHES: &[(&str, usize, TitleKind)] = &[
+    // graphics.gamma: the title's default 15 is a gamma of 2.4 (gamma x 0.0533 + 1.6).
+    ("WINMAC_GAMMA", 0x490, TitleKind::Gamma),
+    // Shadows of see-through surfaces: leaves, fences.
+    ("WINMAC_SEE_THROUGH_SHADOWS", 0x59C, TitleKind::Level),
+    ("WINMAC_TREE_QUALITY", 0x5C8, TitleKind::Level),
+    // The water's wave simulation and how finely its surface is divided.
+    ("WINMAC_WATER_WAVES", 0x608, TitleKind::Level),
+    ("WINMAC_WATER_TESSELLATION", 0x60C, TitleKind::Level),
+    ("WINMAC_LIGHTING_QUALITY", 0x4B4, TitleKind::Level),
+    // Time-of-day effects.
+    ("WINMAC_TIMECYCLE_QUALITY", 0x61C, TitleKind::Level),
+    // Parallax occlusion: depth in bricks and road surfaces.
+    ("WINMAC_POM_QUALITY", 0x584, TitleKind::Level),
+    // The flat stand-ins drawn for far trees.
+    ("WINMAC_IMPOSTER_QUALITY", 0x5D0, TitleKind::Level),
+    ("WINMAC_GRASS_SHADOWS", 0x5A4, TitleKind::Level),
+    // Shadows cast from farther away.
+    ("WINMAC_LONG_SHADOWS", 0x5A8, TitleKind::Flag),
+    // Rounder trunks and branches.
+    ("WINMAC_TREE_TESSELLATION", 0x5CC, TitleKind::Flag),
+];
+
+// Every field lies inside the block, whichever of the three kinds it is.
+const _: () = {
+    let mut i = 0;
+    while i < TITLE_SWITCHES.len() {
+        assert!(TITLE_SWITCHES[i].1 + 4 <= SETTINGS_BLOCK);
+        i += 1;
+    }
+};
+
+/// The switches `get` has a value for, each checked against its range. One outside it is named
+/// and left as the title has it.
+fn title_fields(get: impl Fn(&str) -> Option<String>) -> Vec<TitleField> {
+    let mut out = Vec::new();
+    for &(switch, at, kind) in TITLE_SWITCHES {
+        let Some(text) = get(switch) else { continue };
+        let value = match (kind, text.trim().parse::<u32>()) {
+            (TitleKind::Gamma, Ok(v)) if v <= 30 => TitleValue::Exact(v),
+            (TitleKind::Level, Ok(v)) if v <= 3 => TitleValue::AtLeast(v),
+            (TitleKind::Flag, Ok(v)) if v <= 1 => TitleValue::Flag(v == 1),
+            _ => {
+                tracing::warn!("{switch}={text} is not a value it takes: left as the title has it");
+                continue;
+            }
+        };
+        out.push(TitleField { switch, at, value });
+    }
+    out
+}
+
+impl TitleField {
+    /// What the block holds in this field.
+    ///
+    /// # Safety
+    /// `block` is the title's settings block, `SETTINGS_BLOCK` readable bytes.
+    unsafe fn read(&self, block: *const u8) -> u32 {
+        // SAFETY: the field lies inside the caller's block.
+        unsafe {
+            match self.value {
+                TitleValue::Flag(_) => u32::from(block.add(self.at).read()),
+                TitleValue::Exact(_) | TitleValue::AtLeast(_) => block.add(self.at).cast::<u32>().read_unaligned(),
+            }
+        }
+    }
+
+    /// Writes the switch's value into the block; a level only where the block's is lower.
+    ///
+    /// # Safety
+    /// `block` is the title's settings block, `SETTINGS_BLOCK` writable bytes.
+    unsafe fn write(&self, block: *mut u8) {
+        // SAFETY: the field lies inside the caller's block.
+        unsafe {
+            match self.value {
+                TitleValue::Flag(v) => block.add(self.at).write(u8::from(v)),
+                TitleValue::Exact(v) => block.add(self.at).cast::<u32>().write_unaligned(v),
+                TitleValue::AtLeast(v) => {
+                    if self.read(block) < v {
+                        block.add(self.at).cast::<u32>().write_unaligned(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The switches that are set, read once before the title runs.
+static TITLE_FIELDS: OnceLock<Vec<TitleField>> = OnceLock::new();
+/// Whether the title has applied a settings block since the hook was placed.
+static SETTINGS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The quality switches' fields into the settings block the title is about to make current, from
+/// the settings apply's detour ([`settings_applied`]). The first block's values are noted, the
+/// title's own beside what it runs with.
+fn write_title_fields(settings: usize) {
+    let Some(fields) = TITLE_FIELDS.get() else { return };
+    if settings == 0 || fields.is_empty() {
+        return;
+    }
+    let first = !SETTINGS_SEEN.swap(true, Ordering::AcqRel);
+    let block = settings as *mut u8;
+    for f in fields {
+        // SAFETY: the title's settings block, `SETTINGS_BLOCK` bytes of its own writable memory,
+        // which it is about to read whole on this thread; each field lies inside it
+        // (`the_title_switches_fields_lie_inside_the_block_and_apart`).
+        let (was, now) = unsafe {
+            let was = f.read(block);
+            f.write(block);
+            (was, f.read(block))
+        };
+        if first {
+            tracing::info!("title settings: {} {now} (the title's {was})", f.switch);
+        }
+    }
+}
+
+static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    write_title_fields(settings);
+    // SAFETY: original function with its own arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    // SAFETY: the title's manager and settings block, writable on the applying thread.
+    unsafe { winmac_hle::settings::applied(manager, settings as *mut u8, || original(manager, settings, flag)) }
+}
+
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    // SAFETY: the title's frame settings manager at needs_update entry.
+    unsafe { winmac_hle::settings::asking(manager) };
+    // SAFETY: original function with its own argument.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+static HDR_SUPPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's screen takes HDR: no while the player has HDR off in the settings menu.
+extern "system" fn hdr_supported() -> u8 {
+    if winmac_hle::settings::hdr_held_off() {
+        return 0;
+    }
+    // SAFETY: the original function, which takes nothing.
+    let original: extern "system" fn() -> u8 = unsafe { std::mem::transmute(HDR_SUPPORTED.load(Ordering::Acquire)) };
+    original()
+}
+
+/// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
+/// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
+/// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
+/// The title quality switches ([`TITLE_SWITCHES`]) go into the same block.
+pub fn title_settings(base: usize) {
+    let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
+        return;
+    };
+    let group = [
+        ("frame_settings_mgr_apply", &m.apply, settings_applied as *const () as usize, &SETTINGS_APPLY),
+        ("frame_settings_mgr_needs_update", &m.needs_update, settings_asked as *const () as usize, &SETTINGS_ASK),
+    ];
+    let fields = title_fields(|switch| std::env::var(switch).ok());
+    let names: Vec<&str> = fields.iter().map(|f| f.switch).collect();
+    let _ = TITLE_FIELDS.set(fields);
+    if group_matches(base, &group) && place_group(base, &group) {
+        winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        winmac_hle::settings::hook_hdr_sliders(base + m.hdr_listener, base + m.hdr_paper_white);
+        let hdr = [("the screen's HDR", &m.hdr_supported, hdr_supported as *const () as usize, &HDR_SUPPORTED)];
+        if group_matches(base, &hdr) && place_group(base, &hdr) {
+            winmac_gpu::hdr::title_switches();
+        }
+        tracing::debug!("hook: title frame settings manager detoured (motion blur)");
+        if !names.is_empty() {
+            println!("title settings {} set in the title's own settings", names.join(", "));
+        }
+    } else if !names.is_empty() {
+        println!("title settings {} not set: the title's settings apply is not the code the table names", names.join(", "));
+    }
+}
+
+/// Opt-in bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
+pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
+    if std::env::var_os("WINMAC_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        instance_list::install(base, size_of_image);
+    }
+}
+
+mod instance_list {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+    use winmac_game::hooks::InstanceList;
+
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(list.add.rva)?;
+            let first = base.checked_add(list.first)?;
+            let end_at = base.checked_add(list.end_at)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0
+                || add.checked_add(list.add.entry.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE)
+                || capacity != CAPACITY
+                || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self { add, first, end_at, last })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self { first, last, end_at, .. } = self;
+            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
+                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                    n.checked_add(1).filter(|&next| next <= PERMITS)
+                })
+                .map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout,
+        active: &AtomicUsize,
+        cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize,
+        instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        })
+        .is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
+            tracing::warn!(
+                ?reason,
+                capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else { return 0 };
+        // SAFETY: the loader published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
+        forward(
+            layout,
+            &ACTIVE,
+            || {
+                // SAFETY: checked entry bytes, bounds and alignment.
+                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
+            },
+            |arg| original(arg),
+            instance,
+        )
+        .unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(base: usize, size: usize) {
+        let Some(list) = winmac_game::hooks::hooks().instance_list else {
+            tracing::warn!("instance list: no guard for this build");
+            return;
+        };
+        let Some(layout) = Layout::checked(base, size, list) else {
+            tracing::warn!("instance list: invalid image layout");
+            return;
+        };
+        // SAFETY: checked bounds inside the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
+        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: before title threads start; loader compares bytes again.
+        match unsafe {
+            winmac_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
+        } {
+            Ok(()) => {
+                println!("instance guard on (47,500-entry array; WINMAC_INSTANCE_LIST_GUARD=1)");
+                tracing::info!("instance list: bounded append guard installed");
+            }
+            Err(e) => tracing::warn!("instance list: detour failed: {e}"),
+        }
     }
 }
 
@@ -292,11 +1157,114 @@ fn balanced_render_dimensions() {
 #[test]
 fn render_percent_is_bounded_and_grid_aligned() {
     assert_eq!(render_percent("balanced"), Some(58));
-    for invalid in ["quality", "57%", "67%", "65", "0.65", ""] {
+    for invalid in ["quality", "43%", "67%", "65", "0.65", ""] {
         assert_eq!(render_percent(invalid), None);
     }
-    for (mode, expected) in [("58%", (1120, 624)), ("62%", (1184, 672)), ("65%", (1248, 704)), ("66%", (1264, 720))] {
+    for (mode, expected) in [("50%", (960, 544)), ("52%", (992, 560)), ("54%", (1040, 576)), ("58%", (1120, 624)), ("62%", (1184, 672)), ("65%", (1248, 704)), ("66%", (1264, 720))] {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
     }
+    for (mode, expected) in [("44%", (1008, 624)), ("50%", (1152, 720)), ("58%", (1344, 848))] {
+        let p = render_percent(mode).unwrap();
+        assert_eq!((scaled_side(2304, p), scaled_height(1440, p)), expected);
+    }
+    for output in [720, 936, 1080, 1440] {
+        assert!((44..=66).all(|p| scaled_height(output, p) % 64 != 0 && (scaled_height(output, p) - scaled_side(output, p)).abs() <= 16));
+    }
+}
+
+#[test]
+fn first_person_stub_preserves_regs_and_embeds_targets() {
+    let selecting = 0x1122_3344_5566_7788usize;
+    let original = 0x8877_6655_4433_2211usize;
+    let stub = encode_first_person_stub(selecting, original);
+    // Prologue: push rax; pushfq; push rax..r11; sub rsp, 0x80
+    assert_eq!(&stub[..20], &[
+        0x50, 0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+    ]);
+    // Embedded selecting target before `call rax` (0xFF 0xD0)
+    assert!(stub.windows(10).any(|w| w[..8] == (selecting as u64).to_le_bytes() && w[8..] == [0xFF, 0xD0]));
+    // Embedded original_slot target before `mov rax, [rax]; mov [rsp+0x40], rax`
+    assert!(stub.windows(16).any(|w| {
+        w[..8] == (original as u64).to_le_bytes()
+            && w[8..] == [0x48, 0x8B, 0x00, 0x48, 0x89, 0x44, 0x24, 0x40]
+    }));
+    // Epilogue: pop r11..r8, rdx, rcx, rax, popfq, ret
+    assert!(stub.ends_with(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D, 0xC3]));
+}
+
+#[test]
+fn the_title_switches_fields_lie_inside_the_block_and_apart() {
+    let size = |kind: TitleKind| if matches!(kind, TitleKind::Flag) { 1 } else { 4 };
+    for (i, &(switch, at, kind)) in TITLE_SWITCHES.iter().enumerate() {
+        assert!(switch.starts_with("WINMAC_"), "{switch}");
+        assert!(at + size(kind) <= SETTINGS_BLOCK, "{switch}");
+        for &(other, other_at, other_kind) in &TITLE_SWITCHES[i + 1..] {
+            assert_ne!(switch, other);
+            assert!(at + size(kind) <= other_at || other_at + size(other_kind) <= at, "{switch} and {other}");
+        }
+    }
+}
+
+#[test]
+fn a_title_switch_takes_only_its_range() {
+    let set = |pairs: &'static [(&'static str, &'static str)]| {
+        title_fields(move |switch| pairs.iter().find(|(name, _)| *name == switch).map(|(_, v)| (*v).to_owned()))
+    };
+    assert_eq!(set(&[]), vec![]);
+    assert_eq!(
+        set(&[("WINMAC_GAMMA", "17"), ("WINMAC_TREE_QUALITY", " 1 "), ("WINMAC_LONG_SHADOWS", "1"), ("WINMAC_TREE_TESSELLATION", "0")]),
+        vec![
+            TitleField { switch: "WINMAC_GAMMA", at: 0x490, value: TitleValue::Exact(17) },
+            TitleField { switch: "WINMAC_TREE_QUALITY", at: 0x5C8, value: TitleValue::AtLeast(1) },
+            TitleField { switch: "WINMAC_LONG_SHADOWS", at: 0x5A8, value: TitleValue::Flag(true) },
+            TitleField { switch: "WINMAC_TREE_TESSELLATION", at: 0x5CC, value: TitleValue::Flag(false) },
+        ]
+    );
+    // Past the range, not a number, or another switch's kind of value: left as the title has it.
+    assert_eq!(
+        set(&[
+            ("WINMAC_GAMMA", "31"),
+            ("WINMAC_TREE_QUALITY", "4"),
+            ("WINMAC_WATER_WAVES", "high"),
+            ("WINMAC_LONG_SHADOWS", "2"),
+            ("WINMAC_POM_QUALITY", "-1"),
+            ("WINMAC_LIGHTING_QUALITY", ""),
+        ]),
+        vec![]
+    );
+}
+
+#[test]
+fn a_title_level_is_raised_and_never_lowered() {
+    let mut block = vec![0xA5u8; SETTINGS_BLOCK];
+    let put = |block: &mut [u8], at: usize, v: u32| block[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let get = |block: &[u8], at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    put(&mut block, 0x490, 15); // gamma
+    put(&mut block, 0x5C8, 0); // tree quality, below the switch
+    put(&mut block, 0x608, 3); // water waves, above the switch
+    block[0x5A8] = 0; // long shadows
+    block[0x5CC] = 1; // tree tessellation
+    let before = block.clone();
+    let fields = [
+        TitleField { switch: "WINMAC_GAMMA", at: 0x490, value: TitleValue::Exact(17) },
+        TitleField { switch: "WINMAC_TREE_QUALITY", at: 0x5C8, value: TitleValue::AtLeast(2) },
+        TitleField { switch: "WINMAC_WATER_WAVES", at: 0x608, value: TitleValue::AtLeast(2) },
+        TitleField { switch: "WINMAC_LONG_SHADOWS", at: 0x5A8, value: TitleValue::Flag(true) },
+        TitleField { switch: "WINMAC_TREE_TESSELLATION", at: 0x5CC, value: TitleValue::Flag(false) },
+    ];
+    for f in &fields {
+        // SAFETY: a block of `SETTINGS_BLOCK` bytes.
+        unsafe { f.write(block.as_mut_ptr()) };
+    }
+    assert_eq!(get(&block, 0x490), 17);
+    assert_eq!(get(&block, 0x5C8), 2);
+    assert_eq!(get(&block, 0x608), 3);
+    assert_eq!((block[0x5A8], block[0x5CC]), (1, 0));
+    // SAFETY: as above.
+    assert_eq!(unsafe { fields[3].read(block.as_ptr()) }, 1);
+    // A flag is one byte, and nothing outside the five fields changed.
+    let touched = |i: usize| [0x490, 0x5C8, 0x608].iter().any(|at| (*at..at + 4).contains(&i)) || i == 0x5A8 || i == 0x5CC;
+    assert!((0..SETTINGS_BLOCK).all(|i| touched(i) || block[i] == before[i]));
 }

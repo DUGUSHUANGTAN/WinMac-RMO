@@ -1164,58 +1164,51 @@ impl Drop for View {
 /// title's own mapping calls share with every DirectStorage worker. `None`
 /// if a page is unknown or `pages` ends early.
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+    runs_with_wait(pages, offset, len, winmac_gpu::metal_wait_serial)
+}
+
+fn runs_with_wait(
+    pages: &[usize], offset: usize, len: usize, wait: impl FnOnce(u64),
+) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    // A failed lookup must leave every wait intact. Another worker can look
+    // up the same page while we wait outside the page table lock.
+    let mut pending = Vec::new();
     let mut wait_serial = 0u64;
     let locking = std::time::Instant::now();
-    if shared_lookups() {
-        // Nothing to change when no page waits for the GPU (`unmapped_until`): look under the shared lock.
+    let runs = {
         let physical = physical_read();
         DEST_NS[0].fetch_add(locking.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut runs: Vec<(Slice, usize)> = Vec::new();
-        let mut plain = true;
         for page in pages {
             let slice = physical.pages.get(page)?;
-            if physical.unmapped_until.contains_key(&slice.key(0)) {
-                plain = false;
-                break;
+            let key = slice.key(0);
+            if let Some(&serial) = physical.unmapped_until.get(&key) {
+                wait_serial = wait_serial.max(serial);
+                pending.push((key, serial));
             }
             match runs.last_mut() {
                 Some((first, n)) if Arc::ptr_eq(&first.section, &slice.section) && slice.index == first.index + *n => *n += 1,
                 _ => runs.push((slice.clone(), 1)),
             }
         }
-        if plain {
-            return Some(runs);
-        }
-    }
-    let locking = std::time::Instant::now();
-    let runs = {
-        let mut physical = physical();
-        DEST_NS[0].fetch_add(locking.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let mut runs: Vec<(Slice, usize)> = Vec::new();
-        for page in pages {
-            let slice = physical.pages.get(page)?.clone();
-            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
-                wait_serial = wait_serial.max(s);
-            }
-            match runs.last_mut() {
-                Some((first, n))
-                    if Arc::ptr_eq(&first.section, &slice.section)
-                        && slice.index == first.index + *n =>
-                {
-                    *n += 1;
-                }
-                _ => runs.push((slice, 1)),
-            }
-        }
         runs
     };
     if wait_serial != 0 {
         let waiting = std::time::Instant::now();
-        winmac_gpu::metal_wait_serial(wait_serial);
+        wait(wait_serial);
         DEST_NS[1].fetch_add(waiting.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         DEST_N[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !pending.is_empty() {
+        let mut physical = physical();
+        for (key, serial) in pending {
+            // An unmap during the wait may have raised the serial.
+            if physical.unmapped_until.get(&key) == Some(&serial) {
+                physical.unmapped_until.remove(&key);
+            }
+        }
     }
     Some(runs)
 }
@@ -1289,6 +1282,26 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+/// Views do not overlap, so only the last start below the exclusive end can
+/// reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1300,6 +1313,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // mac: stage 2's counts (`WINMAC_ALIAS_PHYSICAL` set), else nothing.
     let counting = winmac_gpu::physical_counts();
     let mut physical = physical();
+    if pages.is_null() && empty_clear(&physical, base, n) {
+        return address;
+    }
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
         let pages = unsafe { std::slice::from_raw_parts(pages, n) };
@@ -2973,6 +2989,44 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    #[test]
+    fn failed_page_lookup_keeps_the_pending_gpu_wait() {
+        let pages = allocate(1);
+        let key = physical().pages[&pages[0]].key(0);
+        physical().unmapped_until.insert(key, 13);
+        let missing = runs(&[pages[0], usize::MAX], 0, 2 * PAGE).is_none();
+        let kept = physical().unmapped_until.remove(&key);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        assert!(missing);
+        assert_eq!(kept, Some(13));
+    }
+
+    #[test]
+    fn page_wait_remains_visible_until_return_and_spares_a_newer_serial() {
+        let pages = allocate(2);
+        let keys = {
+            let mut table = physical();
+            let keys = [table.pages[&pages[0]].key(0), table.pages[&pages[1]].key(0)];
+            table.unmapped_until.insert(keys[0], 17);
+            table.unmapped_until.insert(keys[1], 19);
+            keys
+        };
+        let mut during = None;
+        let found = runs_with_wait(&pages, 0, 2 * PAGE, |serial| {
+            let mut table = physical();
+            during = Some((serial, table.unmapped_until.get(&keys[0]).copied()));
+            table.unmapped_until.insert(keys[1], 23);
+        });
+        let after = {
+            let mut table = physical();
+            (table.unmapped_until.remove(&keys[0]), table.unmapped_until.remove(&keys[1]))
+        };
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert!(found.is_some());
+        assert_eq!(during, Some((19, Some(17))));
+        assert_eq!(after, (None, Some(23)));
     }
 
     #[test]

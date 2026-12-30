@@ -17,7 +17,7 @@ Related pages:
   - **The native Metal backend** (`WINMAC_GPU=metal`): a bridge inside the Wine process that hands title memory to Metal without copies and encodes the title's work itself. `tools/macos/repro-native.sh` and `tools/macos/play-logged.sh` start it. Its design is in [metal/](metal/).
 - DXMT cannot be used, because it covers Direct3D 11 only.
 
-The target is `x86_64-pc-windows-gnullvm`, not `x86_64-pc-windows-gnu`: on `windows-gnu` Rust keeps its thread-locals in OS TLS slots, and WinMac's loader only saves and restores static TLS, so std aborts when a thread starts. Homebrew has no llvm-mingw, so `tools/macos/gnullvm-cc.sh` links with Homebrew clang and lld against Homebrew's mingw-w64 runtime.
+The target is `x86_64-pc-windows-gnullvm`, not `x86_64-pc-windows-gnu`: on `windows-gnu` Rust keeps its thread-locals in OS TLS slots, and WinMac's loader only saves and restores static TLS, so std aborts when a thread starts. Homebrew has no llvm-mingw, so `tools/macos/gnullvm-cc.sh` links with Homebrew clang and lld against Homebrew's mingw-w64 runtime. With `LINK_PAGES=1` in the environment of the build it also places every section at a whole page of the file, so that Wine maps `winmac.exe` where it otherwise copies it into private memory (its line tables alone are about a hundred megabytes). It is off by default and has not been tried in the game.
 
 The workspace also builds natively on macOS (aarch64), for development. The Windows-only parts are gated with `cfg(windows)` and small stubs stand in for them: the text entry dialog is cancelled, a relaunch request stops the process, and the `translate` command reports that it needs Windows. A native build runs the tests of the portable code (formats, shader recompiler, PE analysis and most of the HLE layer); it cannot run a title, because the loader maps a Windows PE image into the process and calls Windows APIs. A few tests read their own test binary as a PE file or use Windows paths, so they are ignored there.
 
@@ -48,6 +48,17 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
+### Add-on DLLs made for Windows launchers
+
+Some add-ons for the title come as a DLL that a Windows launcher loads from the game's folder under a system library's name, `winmm.dll` most often (subtitle translations, for one). Left in the game's folder it is never loaded here: Windows looks for a program's libraries next to the program, the program is `winmac.exe`, and Wine takes its own `winmm.dll` before any other. Two steps:
+
+1. Copy the DLL and the files it reads (its `.ini`, its data) next to `winmac.exe`, in `target/x86_64-pc-windows-gnullvm/release/`. A rebuild leaves them there; a new `target` folder does not.
+2. Put `WINEDLLOVERRIDES=winmm=n,b` in front of the launcher script, so Wine takes that copy first and its own after. `winmac.sh` adds it to the overrides it sets itself. WinMac.app's custom switches take `WINMAC_` names only; for the app the line goes in the switch set it starts with (`tools/macos/sets/`, where `WINE` names are allowed), and an update replaces that file.
+
+An add-on that checks the name of the program it is loaded into has to accept `winmac.exe` (some read the name from their `.ini`), and it has to find the title's code in memory, not through the program's file, since WinMac maps the title's image itself.
+
+Checked once, on 20 December 2026 on a base M6 (16 GB) with a subtitle translation built as a `winmm.dll` proxy: its own log showed it loaded in `winmac.exe`, found the image and attached its hooks, and the game ran as before. WinMac ships and tests no add-on. One that patches the title's code can break a start; take the override out first when something goes wrong.
+
 ### D3DMetal 4.0 beta 3 or newer
 
 Use the D3DMetal of Game Porting Toolkit 4.0 beta 3 or newer, not the D3DMetal 3.0 bundled with CrossOver 26.2 and 26.3:
@@ -72,31 +83,33 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
+After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
 
 | Input | On foot |
 |---|---|
 | W A S D, G (held) | Move, walk |
 | Mouse | Camera (direct on supported builds) |
-| Left / right button, or Z for aim | Shoot / aim (RT / LT) |
+| Left / right button | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
-| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Tab (held) + mouse | Weapon wheel; Q or Mouse5 turns its page |
 | Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
 | Shift / Space / Ctrl | Sprint (L3) / jump (A) / crouch (B) |
-| F or E | Interact, enter or leave a vehicle (Y) |
-| Q or middle click | Cover (RB) |
+| F | Enter or leave a vehicle (Y) |
+| E | Interact (d-pad right) |
+| Q or Mouse5 | Cover (RB) |
 | B | Melee (X) |
-| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| R, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| O (held) | Half pressure on the triggers, for minigames that ask for a light trigger |
 | Alt (held) + mouse | Mouse as the right stick, for minigames |
-| N / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
-| V, M, Esc or P | Hotwire, view, menu |
-| Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
+| C or middle click / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V (held), M, Esc or P | Hotwire: the sticks pushed together; move the mouse while holding V to turn the right stick, as R does (break-ins). View, menu |
+| Arrows | D-pad (up / down / left / right), including while driving |
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
@@ -104,13 +117,17 @@ Use **WASD** to drive while the arrows navigate the phone. Up opens the phone an
 
 **Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
 
-In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. F10’s Keys page lists the defaults.
+In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. In the game, F10’s Keys page changes them too: pick an action, press Enter, then the new key or mouse button (Esc cancels, Backspace restores the default, Delete unbinds). A change works as soon as the menu closes; the on-screen button prompts show it from the next start. Keys set this way show as "yours", and later default changes leave them alone.
 
-The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/controls.ini` by default. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
+The editor uses `controls.ini` in the saves folder (`~/Library/Application Support/WinMac/Saves` unless moved under **Setup → Saves**), which Rosetta 2 and Native ARM64 Wine share. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 
-On-screen button prompts show the bound keys in place of the pad's pictures (on supported builds, adapted from LARP). Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
+The PC layout shows bound keys by default. With native DualSense input enabled, prompts follow the last device used on supported builds. Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
+
+### PlayStation layout (WinMac.app only)
+
+In WinMac.app choose **Controls → Control layout → PlayStation**. It is the PC layout with the prompts fixed to PlayStation symbols: the launcher starts the game with `WINMAC_KEYMAP=pc WINMAC_PROMPTS=playstation` (`play-main-mac.sh` accepts `WINMAC_KEYMAP=playstation` and does the same). Keys, bindings and controller routing are those of the PC layout, and **Button prompts** is unavailable while it is selected. The icons are redrawn in memory as in "PlayStation button pictures" below; no game file is changed.
 
 ### Xbox layout from before PR #21 (`WINMAC_KEYMAP=xbox`)
 
@@ -132,7 +149,7 @@ In WinMac.app choose **Controls → Control layout → Xbox (pre-PR #21)** and r
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 
-Scripted key presses (`WINMAC_KEYS`) always use this table.
+Scripted key presses (`WINMAC_KEYS` and `WINMAC_KEYS_FILE`) always use this table.
 
 | Key | Pad input |
 |---|---|
@@ -156,6 +173,494 @@ Scripted key presses (`WINMAC_KEYS`) always use this table.
 
 ### Game controllers
 
+#### Native DualSense (experimental, Metal only)
+
+See [USB and Bluetooth support](dualsense.md) for the feature comparison, first setup and audio checks.
+
+Open **Controls** in the native launcher. Below **Control layout**, choose **Configure…**
+next to **DualSense** to set input and [launch defaults](tuning.md#dualsense-launch-defaults)
+offline. A connected controller is optional. Discovery runs while the dialog is open and does not play effects.
+For local wrappers, set `WM_LAUNCHER_PRESET` to an absolute path to a trusted JSON file outside the checkout.
+Use the launcher's `Settings` fields. A minimal example is
+
+```json
+{"exe":"","folder":"","profile":"","keepLog":false,"values":{"WINMAC_DUALSENSE":"1"},"extra":{}}
+```
+
+This seeds a separate set of launch preferences keyed by the file path. Future edits in the app are saved
+separately. Reset loads the preset defaults and keeps chosen paths. Keep Wine and prefix selection in the
+wrapper's environment. Open the app executable from that wrapper each time. The session page omits the
+copyable command for these profiles because it would leave out the wrapper. Missing or unreadable presets
+stop startup. Ordinary Finder launches keep their original preferences.
+
+Run `tools/macos/tests/bench-dualsense.sh` from the repository root for five rounds of simulated input,
+feedback and audio on Apple Silicon and Rosetta, plus launcher settings timings. The optional first argument
+is a local text file of normalized peak amplitudes, one per line. All waveforms and devices are simulated.
+
+
+Build both halves of the bridge together. With the controller paired in macOS or attached by USB, run
+
+```bash
+sh tools/macos/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
+WINMAC_DUALSENSE=1 tools/macos/repro-native.sh "$GAME"
+```
+
+The first DualSense reported by Apple GameController takes slot zero. While it is connected all XInput
+slots are suppressed to avoid duplicate buttons from Wine. Disconnect it to return to Wine. Keyboard
+input and the one-pad setting still work. `WINMAC_HOST_PADS=0` wins. Leave the separate XInput rumble
+switch off. The touchpad click and Create both send View. Options sends Menu. The last 5% of trigger
+travel counts as a full press.
+For optional swipes and a fixed light color see [tuning](tuning.md).
+
+With native feedback active, the [DualSense tab in F10](tuning.md#dualsense-page) sets grip strength,
+soft vibration boost, short pulses, grip routing, trigger vibration, vehicle and adaptive resistance,
+light bar, USB haptics and touchpad behavior. The native
+input poll sends changes through entry 25, operation 6. The main queue applies them on its next tick.
+An older bridge ignores the operation and the tab stays hidden. Saved choices survive reconnects.
+
+GameInput's low and high motor levels control the strength and sharpness of one continuous Core Haptics
+effect. With `WINMAC_DUALSENSE_SPLIT=1`, the low level goes to the left grip and the high level goes
+to the right. A controller without both localities, or an engine that fails to start, falls back to
+the combined effect. The other two levels drive L2 and R2 vibration independently when the title sends them.
+The optional observers below add adaptive resistance and experimental USB audio. Use
+`WINMAC_DUALSENSE_FEEDBACK=0` for input alone. The bridge drops stale output on reconnect, focus loss,
+shutdown or 350 ms without a fresh request. It does not require changes to the Wine registry.
+
+`WINMAC_DUALSENSE_PULSES=1` preserves brief grip effects. When both grips are silent at two
+consecutive 120 Hz polls, the bridge plays the last nonzero low/high pair received between
+them for one poll. Several pulses in one interval become one. A starting haptic player can
+hold a request for up to four poll intervals (about 33 ms) from the original write. The
+bridge discards any pending effect on focus loss or disconnect. This option leaves trigger
+levels and the strength of each pulse unchanged. It cannot supply effects absent from GameInput.
+
+Run `tools/metal/bridge/test-dualsense.sh` for the Mac and Rosetta synthetic tests. Add `--live` for a
+60-second interactive check outside Wine. Squeeze each trigger separately for light feedback. Options
+exits. In play, check one press per button, touchpad click, Create + Options, focus loss, disconnect and
+reconnect on both USB and Bluetooth. Check that vibration stops on exit. No performance or hardware
+compatibility claim is made from the synthetic tests.
+
+Run `tools/metal/bridge/test-dualsense.sh --wine` after setup to exercise the Windows to Mac
+controller interface without a game or controller. It builds a separate scripted bridge in
+`target/metal-dualsense-test`. The test checks vehicle changes, F10 map interruptions, light
+events, stereo haptic samples, mute, stale buffers and 64 reconnects. It runs the audio
+callback in memory without opening an audio device. The standard Wine suite skips this test
+because it needs the scripted bridge. Set `WINDOWS_CC` to override the MinGW compiler path.
+
+#### Reading USB traces
+
+With the audio observer installed, select Trace to measure the stereo mix without
+queueing samples. Choose USB to resume playback on the DualSense page.
+A nonzero active count only means a block contained at least one
+nonzero input sample. Check the effective mode, USB gain, open state and
+rendered frame count separately. Only the latter counts frames copied to
+Core Audio, including silent frames. It cannot verify vibration.
+
+Each summary gives pre-gain left/right RMS and positive-going zero
+crossings. The latter track cycles of a simple tone but cannot identify a
+sound or its frequency content in a complex mix. The maximum queue time
+measures software buffering up to the callback, excluding device latency.
+Each block expires after 45 ms, even if a newer block has arrived.
+
+For wired playback, `WINMAC_DUALSENSE_USB_DETAIL=1` (Standard) boosts quiet
+input by up to 2.5×. The default `2` (Strong) boosts by up to 6×. Both follow the
+louder channel and use the same gain above 25% peak. A full-scale peak
+passes at unity before the USB strength setting. Compare at the same
+USB strength. The log's `usb_peak` and `usb_rms` measure frames delivered
+to Core Audio after both gains, before the device volume. They do not
+measure physical vibration. The original `peak` and `rms` measure the
+game signal. This option has no effect over Bluetooth.
+
+#### Optional vehicle resistance on R2
+
+Rebuild the Metal bridge, then opt in for one launch with
+
+```bash
+WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_TRACE=1 tools/macos/repro-native.sh "$GAME"
+```
+
+This experiment requires native pad input and feedback. At load time WinMac checks
+the expected call before wrapping one vehicle routine in the mapped image.
+The original routine still runs. WinMac reads the current vehicle state on the same thread and leaves
+the files on disk, throttle input and speed control unchanged. Other builds skip the observer.
+Look for `vehicle R2 observer installed` at startup. With tracing enabled, `vehicle R2 on` and
+`vehicle R2 off` report changes sent to GameController.
+
+The vehicle checks follow earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)).
+On macOS the bridge requests 20% strength in one of Apple's ten trigger zones (index 7, about
+70% of travel). The force you feel can vary. Resistance takes priority over R2 vibration while
+active. The bridge clears it on release, loss of focus, disconnect, shutdown or after 250 ms
+without a fresh request. L2 and grip vibration remain independent.
+
+Check that R2 moves freely on foot, then slowly squeeze it while driving a car. Check that you can
+push through to full throttle. Exit the car, switch focus and reconnect the controller. Check for
+stuck resistance after each transition. Repeat over USB and Bluetooth. The automated tests use a
+simulated trigger and cannot measure physical force or verify driving behaviour.
+
+To check just the controller, quit the game and run `tools/metal/bridge/test-dualsense.sh --live-notch`.
+This opens a temporary Mac app. Click **Start test** and keep its window in front. Switching apps
+pauses the timer and releases R2. The launcher saves the log under `target/controller-tests`.
+Pull R2 slowly, releasing it fully between trials. Try R2 alone, then with Cross held (the vehicle
+profile), then with Circle held (maximum resistance from 40% travel, only in this test).
+Hold each button for a second before squeezing R2. Release both and try R2 alone again.
+Options ends the test early. The log separates requests from the controller's reported mode,
+load status and arm position. Responses can lag. The summary ignores the first 150 ms after
+each switch. A missing load report is inconclusive. Check the physical feel separately.
+
+#### Offline driving tests
+
+Run `cargo test -p winmac --bin winmac -- vehicle_` for synthetic cases.
+To replay a local trace, set `WINMAC_TEST_DRIVE_LOG` to an absolute log
+path for this test command only and add `--nocapture` after the filter.
+The native tests decode L2 events again and compare recorded brake flags.
+For logs with road targets, run the same filter with `tools/macos/test-wine.sh`
+in place of `cargo test` and use an absolute Windows path for the log.
+The Wine fixture supplies recorded targets and synthetic pedal demands
+to a simulated controls update. It verifies handoff, update counts and
+pedal bounds. The log cannot reconstruct road geometry, actual vehicle
+speed or every pedal sample. Keep all logs outside version control.
+
+#### Optional adaptive speed limiter
+
+Add `WINMAC_DUALSENSE_SPEED_LIMITER=1` to the R2 command above to opt in for
+one launch. On the supported build, **F10 → DualSense → Adaptive speed limiter**
+toggles the feature during play. Setting it to **default** follows the launcher.
+A saved **on** cannot install it on a later launch without the switch. The
+vehicle resistance setting still controls the physical stop independently.
+
+The limiter uses the game's driving controls and road target. It can alter gas
+and braking while accelerating. The target can differ from the posted limit.
+Hold R2 against the 70% stop on a straight road. Brake or squeeze R2 to 88%
+to override. After an override, hold a partial pull and let the game's re-arm
+timer clear. Coasting with zero throttle leaves the pedals alone and does not restart
+the timer. When R2 is at rest (5% or less) and another device accelerates, the game
+keeps its normal timing and throttle control. The original lookup runs before WinMac
+checks the limiter. WinMac sets the limiter flag only if it is clear and releases its
+own request in the same update, even if there is no next controller frame. If a brake or full-throttle override is still counting down, the
+remaining delay applies when you accelerate again. Loss of focus, a disconnected
+pad or a mismatched vehicle returns control to the normal driving routine.
+
+An earlier Windows implementation (see [NOTICE](../NOTICE))
+provides the driving routine's layout. WinMac checks
+both calls and the intervening instructions before changing the mapped image.
+With tracing enabled, look for `adaptive speed limiter installed` at startup.
+During play, `DualSense speed limiter` reports transitions between `Normal`,
+`Coasting`, `Rearming` and `Held`. After a simple lift, look for `Coasting`
+followed directly by `Held` on a partial pull. A valid `target_mps` is the
+game's target in metres per second. Compare the same route and vehicle with
+the switch off and on. Check braking through a stop and reverse from rest.
+
+#### Optional brake resistance on L2
+
+Add `WINMAC_DUALSENSE_BRAKE=1` to the R2 command above. Both switches default to off.
+The brake option also checks the original controller handler before observing effect changes
+in the mapped game. A successful load prints `title effects installed` and `brakes=true`.
+
+While the vehicle observer is active, the exact ten-zone
+heavy-brake preset
+on the left trigger requests the same 20% stop at about 70% travel. The title decides when to
+send it. WinMac does not infer speed, direction or braking from trigger input. An L2 release,
+unrecognized L2 effect, change of vehicle, loss of focus, disconnect or 250 ms without a vehicle
+update clears the stop. Other effects on R2 and the grips stay independent.
+
+With tracing enabled, compare `DualSense title effect` with `target_id=2` to `vehicle L2 on` and
+`vehicle L2 off`. The first describes the game's request. The other two describe what the
+bridge sends to the controller. Look for `L2 brake load reported` to confirm that GameController
+actually reported resistance. The standalone R2 test cannot verify the game's brake signal.
+Check L2 on foot, reverse from rest, then drive forward and brake. Hold through the stop into
+reverse and check whether the resistance clears. Verify these transitions in the same car.
+
+To enable early braking, also set `WINMAC_DUALSENSE_EFFECTS=1` and
+`WINMAC_DUALSENSE_EARLY_BRAKE=1`. This prepares the same stop when the
+lighter L2 curve is active, the R2 stop is available, R2 is at least 15% down and L2 is
+at most 5% down. The initial window expires after 2.25 seconds of coasting or 500 ms
+after L2 passes 5%, whichever comes first.
+Changing the effect cancels preparation immediately. A recognized brake takes over
+without resending the stop. Holding only L2 from rest cannot start preparation.
+The game can still send its own brake effect. This test has no signed speed signal,
+so check quick changes into reverse separately. Neither trigger input is altered.
+
+Early braking includes retry by default. Set `WINMAC_DUALSENSE_BRAKE_RETRY=0` before
+launch to keep only the initial window. Setting it to `1` cannot enable early braking by itself.
+After at least half a second of continuous qualifying throttle on the same light
+curve, preparation can last up to 3.75 seconds from the last qualifying sample.
+Returning L2 to 5% or less before its 500 ms deadline lets a new pull use a fresh
+500 ms within that same coast. A held pull that times out loses this extra window.
+A brake confirmation, effect change, missing R2 stop, expired vehicle, change of
+car or loss of focus clears the extension. Neither a tap nor a release extends the coast.
+
+This opt-in does not determine direction. A quick stop followed by reverse while
+the light effect persists may still encounter resistance. Compare a three-second
+coast, three quick taps, reverse from rest and holding through a stop. A `stop=retry`
+crossing means only the extra window requested the stop. Offline bridge tests simulate
+the same pulls with the default, explicit retry and retry disabled.
+
+Retry also recognizes an alternate pair of L2 curves. Switching profiles
+clears the previous preparation. The alternate light curve requires the same
+throttle and release checks. The stronger curve can occur during coasting, so it
+only confirms a pending pull on that profile with L2 above 5%. The hold ends
+on release, a changed effect or after one second, whichever comes first.
+The trace labels these hints `AlternatePrepare` and `AlternateConfirm`.
+They do not independently request a brake stop. Check the crossing and load
+reports as well as the hints. Test a five-second acceleration, brake to a stop,
+release both triggers for five seconds, then reverse for five seconds.
+
+With `WINMAC_DUALSENSE_TRACE=1`, compare the packet numbers on `L2 preparation`,
+`L2 crossed 70%` and the title effect. The crossing reports the requested stop on
+the first sample at or beyond 70% in a pull. Check the load report separately.
+
+#### Experimental controller observers
+
+Each requires a native DualSense on the supported Series build. The switches below are optional.
+Use a matching build of the Metal bridge. The launcher can install the observers before
+the title starts, then the [DualSense page](tuning.md#dualsense-page) controls them live.
+The build check and the expected controller, mixer and camera entries protect other builds.
+Controller effects and gestures are local to the native route. Keep Wine rumble disabled
+if your setup needs the XInput workaround.
+
+```bash
+WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_BRAKE=1 \
+WINMAC_DUALSENSE_EFFECTS=1 WINMAC_DUALSENSE_MAP=1 WINMAC_DUALSENSE_AUDIO=1 \
+WINMAC_DUALSENSE_TRACE=1 WINMAC_PROMPTS=auto tools/macos/repro-native.sh "$GAME"
+```
+
+**Effects and lights.** With the vehicle observer, `WINMAC_DUALSENSE_EFFECTS=1`
+reads effect changes for both triggers and the light bar. Each trigger can receive
+a single position, a range, a slope, a ten-zone curve or single- or multi-zone
+vibration. The bridge normalizes strengths, positions and frequency to Apple's
+[trigger modes](https://developer.apple.com/documentation/gamecontroller/gcdualsenseadaptivetrigger).
+The physical force and frequency need comparison on a controller. Each side releases
+independently. Non-vehicle effects expire after two seconds without a new request.
+A vehicle stop takes precedence over vibration on its side. The brake observer also
+recognizes an additional recorded L2 profile.
+Its presence during braking and absence during reverse on this build need a driving test.
+A trigger stop changes the feel only. It does not control road speed.
+
+**Touchpad.** `WINMAC_DUALSENSE_MAP=1` installs a callback in the open world map.
+Lift before starting a drag. A single finger pans and changing the distance between two
+fingers zooms around the center. A click, loss of focus, entering F10 or a gap longer than
+250 ms clears pending movement. Map motion goes directly to the active camera. It cannot
+issue driving commands. Compare one and two fingers while opening and closing the map,
+then repeat in F10 and check that the menu selection stays still.
+
+**USB haptics.** `WINMAC_DUALSENSE_AUDIO=1` enables the
+PadHaptics
+observer and defaults to USB playback. The observer is off by default.
+For a measurement without playback, select **Trace only** or set
+`WINMAC_DUALSENSE_AUDIO_MODE=1`. This mode logs activity, peak and RMS, with timestamps
+and buffer counts, without opening audio output or saving samples. A stored F10 choice
+overrides the launch mode. Choose **Default** in F10 to follow the launcher.
+
+Run `tools/metal/bridge/test-dualsense.sh --probe-usb` to check the device format without
+playing anything. With the game closed, `--probe-usb-output` also queues about 200 ms
+of silence. It checks that the output callback runs and closes the stream. Both the probe
+and the live USB path disable and verify all input streams for their own callback before
+starting. Other clients keep their current routing.
+
+The experimental `USB` mode needs one native DualSense and one matching four-channel USB
+endpoint at 48 kHz with interleaved Float32 output. USB strength defaults to 10
+with Strong detail enhancement. Only channels 3 and 4 receive samples in the ordinary build. The separate speaker trial
+below also uses channels 1 and 2. Neither build selects a system output. The queue holds at most 2,048 frames and discards queued samples after a 45 ms gap in input.
+USB playback releases the grips to ordinary vibration if the device is muted, its
+level is unavailable or the stream stalls. F10 reports the current status. Without
+a USB endpoint, a single Bluetooth DualSense receives the same queues as
+[controller reports](dualsense.md#bluetooth-audio). [Sony's compatibility notes](https://www.playstation.com/en-us/support/hardware/pair-dualsense-controller-bluetooth/)
+do not list native Mac support for the full haptic feature. A supported endpoint and
+rendered samples do not prove that the actuators moved.
+
+**Wired comparison with the game closed.** Run
+`tools/metal/bridge/test-dualsense-usb.sh` for offline checks or add `--inspect`
+to read the USB endpoint, gamepad and available output controls. With just one
+DualSense wired and Bluetooth disconnected, `--compare` sends short left and
+right cues. The comparison makes two nonexclusive HID output requests
+with the emulated rumble flags clear, as described in
+[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c).
+The test leaves the system output, volume, microphone, triggers and lights alone.
+
+| Cue | What to compare |
+|---|---|
+| A | USB alone before this process starts GameController feedback |
+| B | Same USB cue after the first mode request |
+| C | Ordinary Apple grip vibration on both sides |
+| D | USB with the Apple player stopped and engine open |
+| E | USB after requesting engine shutdown |
+| F | USB after another mode request |
+
+Record which letters you felt. If B or F restores a missing cue, investigate
+mode selection. If D fails but E works, investigate engine lifetime. C alone
+does not prove the USB output is usable. A successful write only means the OS
+accepted the report. Use **Trace only** for comparisons with ordinary vibration.
+
+#### USB recovery
+
+The standard bridge now includes wired recovery. The older `--usb-audio-trial`
+build flag remains compatible. When USB playback opens, the bridge requests
+audio mode from one matching wired pad. It repeats that request after trigger
+changes, including release. It waits 50 ms for paired changes to
+settle and limits that wait to 125 ms during continuous updates. Unchanged
+trigger settings do not cause new reports.
+
+USB playback reserves the grips for 250 ms at startup and after each buffer
+consumed from the game, including quiet passages. Empty callbacks cannot
+extend the reservation. A stalled stream, missing device, or failed or
+timed-out request allows Apple vibration again. Switch to Trace and back to
+USB to retry. Check the first effect after a quiet interval and after applying
+and releasing each trigger. Return to Trace for conventional vibration and
+check a Bluetooth reconnect separately.
+A successful HID request does not tell us which pulses a player felt.
+
+#### Temporary USB volume
+
+The Advanced option **Temporary USB volume** (`WINMAC_DUALSENSE_USB_VOLUME=1`) is
+off by default. The permission is saved like other launcher choices. The
+helper attempts restoration when playback ends. Choose it before launch and keep the
+controller wired with the headphone jack empty. Lower USB strength in F10 for gentler vibration.
+
+USB discovery, stream setup and speaker routing run on a serial device queue separate
+from the 120 Hz input timer. A route change silences buffered audio immediately and
+discards replies from the old route. The bridge checks the output level every half second while open. A level
+at or below −90 dB, a mute flag or an unreadable level prevents USB playback.
+Ordinary vibration remains available. With permission, only the low-level case
+can start the helper beside the bridge. It checks the device UID, USB format,
+headphone jack and both macOS default outputs before raising the pad to −12 dB.
+It never clears a mute flag or writes the Mac’s default output. A manual volume
+change takes priority. Switch to Trace and back to retry after correcting a problem.
+
+The helper restores the saved level when USB playback ends, focus is lost or
+the game exits. A pipe closes even if the process crashes. If the pad disappears,
+the helper waits up to 90 seconds for the same UID. It checks that the wired
+pad is still present and reads back the level on a live audio device after
+250 ms. On reconnect, ordinary rumble remains available while the previous
+helper finishes. The new helper allows up to two seconds for the wired gamepad
+and its audio output to become available. It matches the same controller by UID
+even if macOS assigns a different device number. If the first volume or UID
+read fails, the bridge checks again before deciding whether to adjust it.
+An interrupted helper, a long disconnect or switching the controller to a default
+output can leave the temporary level in place. Before raising it the helper saves the
+original dB value in a private file in `.winmac-dualsense` under the Wine prefix
+(Application Support outside Wine). The filename uses a SHA-256 digest of the audio UID.
+If it cannot safely save and lock the record, it skips the adjustment.
+
+On the next opted-in selection with the same UID and prefix, an isolated output and a
+clear jack, the helper restores an outstanding −12 dB adjustment before starting another.
+A different manual level wins. A manual selection of exactly −12 dB looks like the
+temporary level. Recovery cannot run while the option is off, with a different UID or
+prefix, or when macOS reports the pad as a default output. Verify the level if in doubt.
+The helper is an optional build. No system service or driver is installed.
+
+#### Wired controller speaker trial
+
+This is opt-in on the supported Series build. Setup and the launcher updater build the separate
+speaker bridge alongside the standard bridge. For a manual developer build, run
+
+```sh
+sh tools/macos/metal-bridge.sh target/metal-speaker-trial /opt/homebrew/bin/x86_64-w64-mingw32-gcc --speaker-trial
+bash "Build Launcher.command"
+```
+
+In the DualSense dialog, choosing **Controller speaker → On** enables **USB audio observer** and
+**USB speaker trial** for the next launch. The launcher selects the trial bridge.
+When FSR 4 is selected, its bridge also supports the wired speaker. If that bridge
+is missing or outdated, the trial bridge keeps speaker support with MetalFX temporal.
+The F10 speaker switch can mute or resume sound without changing the upscaler.
+With Native ARM64 Wine there is one bridge, which holds the speaker path as well.
+This leaves the hardware volume permission and any explicit trace or mute settings alone.
+From the shell set
+`BRIDGE_DIR=metal-speaker-trial`, `WINMAC_DUALSENSE_SPEAKER=1` and the existing
+native input, feedback and audio observer switches. With one DualSense,
+set **USB haptics** to USB and **USB strength** above zero. In F10 switch
+**Controller speaker** on and start with **Speaker volume** 3. A saved F10
+choice wins over its launcher default. The speaker shares the [USB output level](#temporary-usb-volume) with the grips.
+
+The supported Series build's trial can mirror voices that the title directs to its
+controller output (selector 6). It adds a mono send after the normal output
+is built. Ordinary dialogue, music and effects are never selected by name or
+taken from the main mix. A call, navigation prompt or minigame cue is only
+eligible if it uses this route. Specific scenes still need listening tests.
+
+With the wired speaker enabled, **Police scanner** defaults to **Dispatch**.
+It follows the game's front-end scanner audio as soon as the game sends it.
+There is no need to change a setting after unlocking the scanner. An explicit
+**Off** stays off and leaves other controller sounds alone. Older settings saved
+as `on` select Dispatch. **Environmental radio** copies the positional group.
+**Automatic** gives dispatch priority and resumes environmental audio after
+80 ms without a dispatch signal. Normal game output stays audible.
+When the wired speaker is ready, select **Test speaker** and press Cross or
+Enter for two rising notes. The notes briefly replace the controller copy.
+This action is never saved. An absent or ambiguous pad,
+missing jack status, headphones in the pad, or an unavailable bridge disables
+the copy. Switching away, disconnecting, or turning the copy off clears its
+queues. All original game sends remain intact, including when there is no
+room for another send or when the controller disconnects.
+
+The F10 volume curve keeps level 3 at its original chime amplitude. Level 5
+is 7.1 dB above 3. Level 10 is 7.6 dB above the previous maximum for the
+same chime. For radio audio, a peak follower raises quieter passages by up
+to 4.1 dB and releases over 120 ms. The test notes bypass this compression.
+Both paths use a soft limiter above 40% of digital full scale, with a 50%
+ceiling. The speaker's hardware setting and the two grip channels are unchanged.
+
+With `WINMAC_DUALSENSE_TRACE=1`, compare an idle interval with separate
+phone dialing, connected speech, a GPS turn, and a dispatch. The log records
+selector 6 visits, successful extra sends, and separate block counts and
+peaks for the controller group and each scanner source. A nonzero visit
+count by itself does not confirm that a voice reached the speaker. Speaker
+status includes the mode and volume, even when only the level changes.
+Playback summaries include input and output peak and RMS, digital gain,
+limited, dropped, stale and invalid sample counts, and chime frames and
+completion. A chime request can be accepted before any samples play.
+These counters measure digital output. Only listening confirms audibility.
+No audio recording is saved.
+
+Run `sh tools/metal/bridge/test-dualsense-speaker.sh` for offline checks on
+both architectures. `target/test-dualsense-speaker --inspect-jack` reads
+jack status only. The optional standalone `--speaker-test` needs a single
+foreground wired pad set to −12 dB with no headphones. A plays two notes,
+B adds grip pulses, C adds the vehicle stops. The program releases the stops
+and selects the jack on exit. With the same setup, `--volume-test` plays
+two rounds of identical notes at three different F10 levels with no vibration.
+Neither test sets the device volume. Keep the cable connected. The scripted
+Wine test uses synthetic samples only.
+
+#### DualSense diagnostics
+
+`WINMAC_DUALSENSE_TRACE=1` writes one summary per active second and flushes it on focus loss,
+disconnect or shutdown. All lists use GameInput order (low, high, L2, R2). `calls` counts accepted
+requests and `nonzero` counts those above zero for each motor. `replaced` counts writes superseded
+before the next controller tick. A replacement can be an identical value or a deliberate stop.
+`short_pulses` counts quiet poll intervals with a recent nonzero grip pair in between, even
+when preservation is off. `preserve=1` indicates that the option is enabled. To compare the
+two modes, the synthetic test moves a 4 ms pulse through 100 equally spaced start times.
+At a simulated 120 Hz the mock player starts 48 times by default and 100 with preservation.
+`request_peak` and `output_peak` use a 0–65535 scale. Output grip values describe the low and high
+levels passed to the player before the strength curve. Trigger values include the vibration setting.
+In combined mode the two grip numbers describe the inputs to the same player.
+For a normalized grip level `x`, boost gives `x * (1 + k * (1 - x)^2)` before grip strength scaling.
+Off, light, medium and high use `k` of 0, 0.5, 1 and 2. At full grip strength, medium raises a 10%
+request to 18.1%. The synthetic tests check all 65,536 levels for each curve and changes to held effects.
+Peaks can cross a second boundary while a player starts. These are software measurements.
+Check the physical vibration separately. The brake option also logs changes to the L2 effect
+kind and the strengths of unrecognized ten-zone curves. The trace omits button presses and
+stick and trigger positions.
+
+#### PlayStation button pictures
+
+`WINMAC_PROMPTS=playstation` redraws the button icons in memory for the supported Series build only.
+It works separately from controller routing, including with a controller read by Wine.
+`WINMAC_PROMPTS=auto` uses native PlayStation symbols, keyboard and mouse key caps or
+the original Xbox symbols according to deliberate input before the one-pad merge.
+Small stick drift and held buttons do not change devices. The settings diagram is unchanged.
+Native DualSense input on Metal defaults to **Follow input** when game controllers are enabled.
+An explicit choice takes priority. Xbox layout and other builds keep their original pictures.
+Check for `PlayStation symbols enabled` during a load-only run and compare the pause menu
+and HUD in play. No controller, icon movie or game file is distributed with the code.
+
+The icon renderer, format readers and loader helpers are from
+[prex-xo's WinMac port](https://github.com/sahib453/WinMac/pull/21) of
+earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)) (commit `a16f0bf` of the WinMac port).
+Automatic prompts follow the active input and use the PC key bindings.
+
+#### Wine controllers
+
 Connect the pad to macOS before play. **Controls → View and edit… → Controller** maps each physical button to a game button across all pads. For example, `pad_a = B` and `pad_b = A` swap Cross and Circle on DualSense. Analog triggers and stick axes keep their original functions. The launcher combines pads with keyboard and mouse by default. Set `WINMAC_ONE_PAD=0` for separate slots, or `WINMAC_HOST_PADS=0` for keyboard and mouse only.
 
 Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the title. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
@@ -163,6 +668,8 @@ Run `./setup.sh` again to add controller support to an older install, then recon
 Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
 
 Tested: a wired Xbox 360 adapter (045e:028e) on an M1 Max (buttons, D-pad diagonals, sticks, triggers, rumble and menu input) and a wireless Xbox controller. The launcher sets `WINMAC_PAD_RUMBLE=0`; `WINMAC_PAD_RUMBLE=1` turns rumble on. An Xbox One S or Elite 2 controller that connects over Bluetooth LE but gives the title no input may need the optional `WINMAC_WINE_XBOX_BLE=1` build (see the switch reference).
+
+A pad that macOS lists as connected but XInput does not (`second XInput module ready ... pads=[]` in the log) may be claimed by Apple's GameController. SDL then leaves it to its MFi driver, which reports nothing to a Wine process without a window, and skips the pad's HID device. `WINMAC_SDL_MFI=0` sets `SDL_JOYSTICK_MFI=0` for Wine, so SDL reads the pad through IOKit HID with its own mapping. Quit Wine first (`wineserver -k`), since the HID bus reads it when it starts. An explicit `SDL_JOYSTICK_MFI` wins. Tested: an 8BitDo Ultimate 2C Wireless (2dc8:301b) over Bluetooth LE on macOS 27.0.1. A test program against setup's SDL2 2.32.10 lists no joystick by default and the pad as a game controller with `SDL_JOYSTICK_MFI=0`; in play, XInput reported `pads=[0]` and the sticks and d-pad moved the game.
 
 PlayStation pads (Sony, vendor 054C) need one registry value in the title's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. The Mac launcher and setup set `DisableHidraw` to 1 in the dedicated play prefix if SDL is installed and the value is absent. Existing values and custom prefixes are left alone. Quit Wine and reopen the game if the bus was already running. To configure it manually with the game closed, run
 
@@ -193,11 +700,56 @@ With the patch, a failed address asks `mach_vm_region` for the mapping in the wa
 
 `WINMAC_WINE_ADDR=1` (off by default, not measured on a Mac) avoids those scans on an unpatched Wine as well: under Wine `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `WINMAC_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views ask for addresses at or above 2 TiB through `MapViewOfFile3`.
 
+### `ntdll-futex-lock-sleeps.patch`: a held wait-on-address lock no longer stops the game
+
+Wine keeps the waiters of `WaitOnAddress` (which Rust's mutexes and condition variables, SRW locks and Windows condition variables all use) in 256 queues, each behind a lock that only spins. Wine gives a thread of idle priority the lowest macOS priority, so when such a thread is taken off its core with the lock held, the threads waiting for the lock keep the cores busy and it is not run again. On an M4 Pro a title thread of idle priority was caught in `RtlWakeAddressSingle`, waking a DirectStorage worker, with 12 to 14 of the 14 DirectStorage workers in `spin_lock` for the same queue: no frame for about 60 s with every core busy, and 30 s in the title crashed in its own code (`write 0x0` in `crashes.log`). It was caught twice in an hour of play, once during a Time Machine backup and once with none running.
+
+With the patch a waiter spins 1024 times and then sleeps, 50 µs eight times and then 1 ms at a time, so the holder gets a core. Whether a freeze was this one shows in the stacks WinMac writes after 5 s with no frame (`WinMac: no frame for 5 s`): many threads with `ntdll.dll+0x3c4..` or `ntdll.dll+0x3c8..` as their first frame (where `spin_lock` is in CrossOver 26.3's `ntdll.dll` without the patch).
+
+### `ntdll-short-yield.patch`: a yield keeps the thread's place
+
+`SwitchToThread`, `Sleep(0)` and Rust's `yield_now` end in Wine's `NtYieldExecution`, and every timed `Sleep` goes through it first. It calls `sched_yield`, which on macOS is `swtch_pri(0)`: while other threads wait for a core, the caller drops to the lowest priority there is, whatever its own, until a core is left over or 10 ms have passed. While none waits it returns at once, so a thread that polls with it burns a whole core. The title polls with `Sleep(0)` in a dozen places, and the workers of WinMac's thread pool yield 33 times before they sleep. In a `sample` of the title on a MacBook Air M5 one of its threads stood in that call in 80 % of the samples and ten of WinMac's workers in 59 to 71 %. Work that such a worker should pick up waits until the thread is let go.
+
+With `WINMAC_SHORT_YIELD=1` a yield is `swtch()`: threads of the same priority go first, those below do not, as on Windows. A thread that yields again and again with no work in between is polling. After 100 µs of that it naps between two polls, for an eighth of the time it has polled and 50 µs at most, which leaves the core to any thread. A timed `Sleep` no longer yields first, nor does the 50 µs sleep of the lock above. Off by default, because it was not measured in the title.
+
+**Measured on a MacBook Air M5 only** (4 fast and 6 efficiency cores), through Wine, not in the title:
+
+| | `sched_yield` | `WINMAC_SHORT_YIELD=1` |
+|---|---|---|
+| A thread that polls with `Sleep(0)`, beside 14 busy threads that rank below it, sees what it waits for | 0.44 to 0.54 ms late, 6.8 ms at most | 0.04 ms late, 0.065 ms at most |
+| The same thread with nothing else running takes | all of a core | 3 % of a core |
+| Preparing a frame's textures on the thread pool, beside 14 busy threads at the ranks the title asks for | 3.7 to 5.3 ms, one in a hundred over 20 | 0.41 to 0.44 ms, one in a hundred over 0.6 |
+| A wait of 50 µs ends late by, and one of 1 ms, nothing else running | 0 and 0 µs | 0 and 46 µs |
+
+`tools/macos/tests/short-yield.sh` takes the function out of the patch and shows the same on any Mac in a few seconds, without Wine or the title.
+
+The native ARM64 Wine yields with `swtch()` already, so there a yield keeps its place without the switch. What it lacks is the nap: `patches-wine12/ntdll-short-yield.patch` adds that to it, behind the same switch.
+
+### `setupapi-devinst-lock.patch`: a crash when a controller appears
+
+Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
+
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
-CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. A stream opened on a device that is not the default stays on that device. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.
+CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.
+
+### `coreaudio-vanished-output.patch`: the sound comes back after a switch
+
+Taking out AirPods mid-game, or connecting them after the start, still left the title silent until a restart: a following unit whose device goes away can stop pulling, the title's spatial stream stays full, and the title opens new streams on the endpoint it had at the start, which is either gone (pinned to no device) or still there (pinned to the old device). With the patch every playback stream follows the default output, a following stream starts its unit again whenever the default output changes (`winmac_coreaudio: the default output changed to <id>: stream <p> started again` on stderr), and a request for a playback device that is gone is answered from the default output.
 
 The title's sound reaches macOS's screen recorder (`screencapture -v -A` and ScreenCaptureKit, in a whole-display capture and in a capture of the title's app alone) when **Include System Audio** is ticked in the Options menu of Cmd+Shift+5. ScreenCaptureKit lists the title as an app named `wine` with no bundle identifier, so a recorder that offers apps to pick by bundle identifier (OBS's per-application audio, for one) may not offer it: record the whole display's audio there instead.
+
+### `mmdevapi-spatial-stream-release.patch`: a released spatial stream stops its timer thread
+
+The title plays through Wine's spatial audio (`ISpatialAudioObjectRenderStream`) and reopens that stream often, about a dozen times a minute in play. In CrossOver's `mmdevapi` every spatial audio object holds a reference on its stream, and the title releases the stream before its objects. So each released stream, its audio client and the client's `audio_client_timer` thread stayed alive, the thread waking every 10 ms. After two hours one session held 1506 such threads of 1628 in the process; `sample` showed most of their time in `cthread_yield`, and the process at 190 % CPU while the title was frozen.
+
+With this patch the objects no longer hold the stream. When the title releases it, the audio client and its timer thread stop at once; objects the title still holds keep only the stream's lock and object list, and `GetBuffer` on them returns `SPTLAUDCLNT_E_RESOURCES_INVALIDATED`, which is what Windows answers for a stream that is gone. `tools/macos/tests/mmdevapi-spatial-stream-release.sh` opens a stream with two objects, releases the stream first and checks that the process has no `audio_client_timer` thread left (it needs `x86_64-w64-mingw32-gcc`, from Homebrew's `mingw-w64`). The patch changes `dlls/mmdevapi/spatialaudio.c`; `build-crossover-wine.sh` rebuilds that DLL and puts it in the installed Wine and in `target/wineprefix-play`.
+
+### `winemac-fullscreen-mask-offset.patch`: the green button's full screen is not black
+
+With the game window on an external display to the left of the built-in one (the external at x = -2560 in the virtual screen), the green button's full screen showed black with a strip of the picture 4 points wide at the left edge; Option-green (maximize) was fine. The game kept rendering and the Metal layer was presented at the screen's size: the black is Wine's. When a window covers its monitor and its window rect differs from its visible rect, `macdrv_WindowPosChanged` asks the Cocoa window for black bars (`setMask:`) that cover everything but the window rect. `setMask:` draws in the content view's coordinates, whose origin is the visible rect's, but the window rect is in the virtual screen's: here the stand-in window, captioned, had its frame hanging 4 points outside the screen, so Wine asked for bars, and the hole landed at the virtual screen's x = -2564 to 4, that is, 4 points of the view. The code is the same in upstream Wine.
+
+With this patch the hole is the window rect offset by the visible rect's origin, so a window whose frame hangs outside its monitor gets no bars and one in an emulated display mode smaller than its monitor gets them around it. The patch changes `dlls/winemac.drv/window.c`; `build-crossover-wine.sh` rebuilds `winemac.so` (the Mac driver's Unix library) and installs it.
 
 ### `coreaudio-underrun-cushion.patch`: the output stream says when it ran dry
 
@@ -211,20 +763,44 @@ winmac_coreaudio: stream 0x... ran dry 4 times in the last 5 s (4 in all, 128 fr
 
 `WINMAC_AUDIO_CUSHION_MS=<1 to 100>` is off unless set. With it an event-driven shared playback stream waits at its start, and again after it ran dry, until that many milliseconds are held beyond one callback (or that long has passed), and its buffer is that much longer than the size the client is told, so a full period still fits on top. It adds that much latency. With 20, two runs on a 24 GB M5 Pro had no `ran dry` line where runs without it had 2 to 10; whether it helps a Mac whose sound crackles has not been measured. Unset or 0, playback is exactly Wine's.
 
+**Experimental adaptive output.** Set `WINMAC_SPATIAL_QUEUE=1` to try a WinMac
+output worker for 48 kHz static float objects. Leave it unset to use the usual
+spatial stream. This path uses shared WASAPI and requires no custom Wine audio
+modules. With Wine builds that add a driver cushion, use
+`WINMAC_AUDIO_CUSHION_MS=0` for a comparable test. Select the output device
+before starting. This mode requires a supported static speaker mask. It does
+not implement dynamic objects, per-object volume or position changes, end-of-stream
+trimming or live device switching.
+
+The worker asks for 256-frame packets. On a device with enough capacity it
+primes at 11 packets and targets at most 12 (about 59–64 ms). A low reserve
+raises the ceiling to 16 packets, then up to 18 (85–96 ms) for repeated dips
+or depletion. Playback stays active while requests speed up to refill. After
+15 seconds without another low reading, the ceiling falls by one packet every
+three seconds until it reaches the initial target. This trades latency for
+more tolerance of scheduling gaps. A long enough stall can still cause silence.
+
+Compare the same workload and output device. The five-second `WinMac PCM queue`
+lines report `pad`, `low_water` and `limit` in frames, cumulative client `starts`,
+and `dry` episodes observed when padding hits zero. The latter is a proxy for
+starvation, not a count of audible glitches or CoreAudio underruns.
+
 **Reading a stuttering run.** Start with `WINMAC_AUDIO_DIAG=1` and keep the log (`tools/macos/play-logged.sh`, or "keep log" in the app):
 
 | In the log | What it means | What to try |
 |---|---|---|
-| `audio diag` lines with `mixer_hz` under 187 | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
+| `audio diag` lines with `mixer_hz` under 187 (summarize with `python3 tools/macos/mixer-summary.py < run.log`) | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | Check that `WINMAC_SLEEP_DIRECT` is not `0` (on by default on native Metal: Wine's yield before each `Sleep` held the mixer's pacing back while the CPU was busy). `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
 | `winmac_coreaudio: ... ran dry` lines that keep coming | The output buffer had too little for CoreAudio | `WINMAC_AUDIO_CUSHION_MS=20` |
 | `spatial audio diag` with `returned_full` above 0 | A full buffer was not free again within 40 ms | Report it with the log |
 | None of these | The gaps are in what the title mixed (decoding), not in its timing | Report it with the log |
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
-`tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+
+`tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, `WINMAC_WINE_GAME_MODE=1`, below).
 
 ## D3DMetal: differences and workarounds
 
@@ -342,6 +918,8 @@ Under Wine, linking mesh and pixel outputs is on by default, and a mesh pipeline
 
 On Series S the title presents two planes: plane 0 is a 1920x1080 overlay and plane 1 the 3840x2160 picture. The window shows the plane whose first resource has the most pixels, and `WINMAC_PRESENT_PLANE=<n>` picks another one. With `WINMAC_PRESENT_COMPOSITE=1` the other plane is also blended over the shown one by a compute pass (`winmac-gpu/src/composite.rs`), scaled to it and using its alpha as straight alpha. Both are off by default; the launcher sets `WINMAC_PRESENT_PLANE=0` and `WINMAC_PRESENT_COMPOSITE=1` for the Series S profile, so the world's plane is shown with the subtitles drawn over it.
 
+The log has a `presented planes` line at the first picture and whenever something in it changes. `colour_spaces` are the planes' `DXGI_COLOR_SPACE_TYPE`s (0 SDR, 12 HDR10) and `picture` says what goes to the screen: `the title's own HDR10`, `SDR, converted for the HDR10 layer` (`WINMAC_HDR=1`, but no plane is HDR10) or `SDR`.
+
 `WINMAC_PRESENT_MAX=1280x720` caps the host presentation pass and DXGI swap chain at 720p. Smaller pictures keep their size. The cap preserves the aspect ratio and applies after the title's rendering and upscaling.
 
 ### Host textures on Macs with 8 or 16 GB
@@ -352,7 +930,7 @@ Host textures fed from title memory are given up when the title has not used the
 - The title's own memory shares that memory but is not in the budget. On an 8 GB Mac the textures alone filled memory into swap long before 90 % of the budget.
 - Memory freed through D3DMetal stays with the process. Released heaps and released committed buffers leave the process's physical footprint (`footprint -p`) where it was, 20 seconds later too, and `ID3D12Device::Evict` does not lower it. New resources reuse that memory first. So the process holds the most GPU memory it ever used, and giving textures up helps only before that peak.
 
-`WINMAC_GPU_BUDGET_MB=<MB>` sets the budget host textures are kept under, in place of the device's. `WINMAC_RAM_LOW` and `WINMAC_RAM_FREE` give textures up by the computer's free memory instead (switch reference). A diagnostics build logs `host textures given up: N (M MB); made again after being given up: ...`, so a run shows whether the pass gives textures up and whether it gives up ones still in use. `WINMAC_SET=16gb` sets the switches used on 16 GB Macs.
+`WINMAC_GPU_BUDGET_MB=<MB>` sets the budget host textures are kept under, in place of the device's. `WINMAC_RAM_LOW` and `WINMAC_RAM_FREE` give textures up by the computer's free memory instead (switch reference). A diagnostics build logs `host textures given up: N (M MB); made again after being given up: ...`, so a run shows whether the pass gives textures up and whether it gives up ones still in use. `WINMAC_SET=16gb` sets the switches used on 16 GB Macs. None of this section applies to the native Metal backend, which has no host textures: there the set turns on `WINMAC_METAL_GOVERNOR=1` (native Metal memory, below).
 
 ### Title buffers on D3DMetal's pages
 
@@ -400,7 +978,7 @@ When every thread stops logging, `WINMAC_STACKS` can print nothing, not even its
 
 ## Lighting stand-ins
 
-With `RAYS=1` the launcher runs the title's own ray-traced lighting on the Mac GPU's ray-tracing hardware (`tools/macos/rays.sh`; [tuning.md](tuning.md)), and with `RAYS=compute` it runs the title's own structure builder and ray programs as translated compute (`tools/macos/rays-compute.sh`); in both the stand-ins below are off. With the default stand-ins, with `RAYS=0`, or on the D3DMetal path, where nothing builds the title's acceleration structures, rays that would light the scene never hit, and these passes stand in for the light they would have brought. The launcher sets `WINMAC_AMBIENT=estimate` with `WINMAC_AMBIENT_FLOOR=0.1`, `WINMAC_AMBIENT_REFLECT_FLOOR=0.15` and `WINMAC_AMBIENT_SKY=0.36,0.01,0.4`, `WINMAC_ALPHA_LIGHT=0` and `WINMAC_RAY_SKIP=activate,shadow` (switch reference).
+With `RAYS=1` the launcher runs the title's own ray-traced lighting on the Mac GPU's ray-tracing hardware (`tools/macos/rays.sh`; [tuning.md](tuning.md)), and with `RAYS=compute` it runs the title's own structure builder and ray programs as translated compute (`tools/macos/rays-compute.sh`); in both the stand-ins below are off. With the default stand-ins, with `RAYS=0`, or on the D3DMetal path, where nothing builds the title's acceleration structures, rays that would light the scene never hit, and these passes stand in for the light they would have brought. The launcher sets `WINMAC_AMBIENT=estimate` with `WINMAC_AMBIENT_FLOOR=0.22`, `WINMAC_AMBIENT_SETTLE=800,12`, `WINMAC_AMBIENT_REFLECT_FLOOR=0.15` and `WINMAC_AMBIENT_SKY=0.36,0.01,0.4`, `WINMAC_ALPHA_LIGHT=0` and `WINMAC_RAY_SKIP=activate,shadow` (switch reference).
 
 All of them find the title's programs by the names in their shader containers and its images by fixed places in their tables, so they only fit this title's shader build. They change no shader translation and no cached pipeline: turning them on or off leaves both caches warm.
 
@@ -436,7 +1014,7 @@ It assumes that what is not on screen sends out what is on screen. It has no occ
 | --- | --- |
 | `WINMAC_AMBIENT=estimate` or `estimate:<share>` | Turns the estimate on, with that share of it (1). A share that is not a number above 0 counts as 1. |
 | `WINMAC_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` | How the slow mean settles: by a time constant in milliseconds, a change by more than `jump` times at once (unset: `250,3`). `0`: 0.04 of the way a frame, which is about 8 s at 3 frames a second. |
-| `WINMAC_AMBIENT_FLOOR=<share>` | The least any texel gets, as a share of the constant stand-in's light (0.3; the launcher sets 0.1). With the sky followed that is `share * gain * mean^power + least`: the sky's part cut to the share, the least level (the night's) whole; `WINMAC_AMBIENT_SKY`, `_LEVEL` and `_TINT` say what that light is. 0: no floor. 1: never darker than the constant stand-in. |
+| `WINMAC_AMBIENT_FLOOR=<share>` | The least any texel gets, as a share of the constant stand-in's light (0.3; the launcher sets 0.22). With the sky followed that is `share * gain * mean^power + least`: the sky's part cut to the share, the least level (the night's) whole; `WINMAC_AMBIENT_SKY`, `_LEVEL` and `_TINT` say what that light is. 0: no floor. 1: never darker than the constant stand-in. |
 | `WINMAC_AMBIENT_LEFT=<multiple>` | How much of what the title's resolve left counts: up to that many times the estimate's luminance, and the larger of the two is written. Unset or 0: the estimate replaces it. With it, `fresh` seconds after a jump the leftover counts for no more than the estimate. |
 | `WINMAC_AMBIENT_AIR=<multiple>` | Bounds what the air scatters by that multiple of the light around, right after the program that adds the lamps' light to it. Unset or 0: the title's own. Without rays the air of a room is lit by the sky's light. |
 | `WINMAC_AMBIENT_SHADE=s,r,n,t` | The shading in creases, as above. |
@@ -468,13 +1046,17 @@ Each switch is read from the environment when the title starts. "Default" is the
 
 | Switch | What it does |
 | --- | --- |
-| `WINMAC_SET=<name>` | `tools/macos/winmac.sh` sets the switches listed in `tools/macos/sets/<name>.txt` (one `NAME=value` a line) before it starts the title, and prints the values that apply. A variable already set in the environment wins over the set. `16gb` holds the switches 16 GB Macs need for the world (fault tracking, the hang watchdog off, earlier texture eviction, shader containers on disk). |
+| `WINMAC_SET=<name>` | `tools/macos/winmac.sh` sets the switches listed in `tools/macos/sets/<name>.txt` (one `NAME=value` a line) before it starts the title, and prints the values that apply. A variable already set in the environment wins over the set. `16gb` holds the switches 16 GB Macs need for the world (fault tracking, the hang watchdog off, shader containers on disk, and earlier texture eviction: `WINMAC_METAL_GOVERNOR=1` on native Metal, `WINMAC_RAM_LOW`, `WINMAC_RAM_FREE` and `WINMAC_EVICT_HEAP_UAV` on the D3DMetal host). |
 | `WINMAC_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that. Only in the build it was written for, and only where the original bytes match. |
+| `WINMAC_RANGE_FIX=0` | Turns off a repair of the title's range allocator, which is on by default. The title reads a slot's sizes before it takes the allocator's lock, so two worker threads can both decide to use the same slot. The free lists are then damaged, and the title hangs or crashes later. With the repair that whole step runs under the title's own lock, and a list link of -1 never counts as free memory. Supported build only: where the title's bytes differ, nothing is changed and a start-up line (`allocator fix`) says so. |
+| `WINMAC_RAIN_RANGE_FIX=0` | Turns off a repair of ground fog in the rain, which is on by default. The rain's height map is drawn from the top and bottom of the rain volume, which the next tick may already have changed, so the fog jumped for one frame. With the repair it uses the pair that belonged to the frame when the title prepared it. Supported build only, with the start-up line `rain fog fix`. |
+| `WINMAC_HANDLE_FIX=1` | Off by default; `tools/macos/play-main-mac.sh` turns it on. Prevents a freeze in which no new frame comes. The title empties a table of instances every frame, sometimes while draw jobs still read it, and a job that looks for an entry that is gone never stops. With the repair the table is emptied only when no job needs it, and a lookup that finds nothing skips that instance for the frame. Unusual events are logged at most once a minute (`instance table: ...`). Supported build only, with the start-up line `instance table`. |
 | `WINMAC_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `WINMAC_READ_STATS=1` | Logs the requests and bytes read from each file, every 30 seconds, for the 30 most read. It shows which files a slow share serves most, so you can copy those to fast local storage. |
-| `WINMAC_EVICT_HEAP_UAV=1` | Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac. |
+| `WINMAC_READ_AHEAD_OFF=<names>` | macOS does not read ahead in these files (`movies.rpf`; `*` is any run of characters, `,` goes between names, `all` is every file). In a file read slowly in order macOS can fetch about 200 MB at once, and on a slow drive every other read waits behind that. Off by default. |
+| `WINMAC_EVICT_HEAP_UAV=1` | D3DMetal host only (nothing reads it with `WINMAC_GPU=metal`). Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac. |
 | `WINMAC_SPILL_SHADERS=1` | Keeps shader containers on disk until they are translated. The title passes tens of thousands of containers and draws with a few hundred, and holding them all took about 700 MB of an 8 GB Mac. |
-| `WINMAC_RAM_LOW=<share>`, `WINMAC_RAM_FREE=<share>` | Set when host textures are given up for the computer's free memory, each as a share of its memory from 0 to 0.5: below `WINMAC_RAM_LOW` free (0.10 by default), until `WINMAC_RAM_FREE` is (0.15, or 0.05 above a `WINMAC_RAM_LOW` set alone). On a 24 GB Mac macOS was already compressing about 800 MB a second with 14 % free, and 0.20 and 0.26 brought the wired peak from 13.9 to 12.9 GB and a world frame from 516 to about 490 ms, with more textures given up and made again. |
+| `WINMAC_RAM_LOW=<share>`, `WINMAC_RAM_FREE=<share>` | D3DMetal host only (nothing reads them with `WINMAC_GPU=metal`; there `WINMAC_METAL_GOVERNOR=1` gives unused textures up). Set when host textures are given up for the computer's free memory, each as a share of its memory from 0 to 0.5: below `WINMAC_RAM_LOW` free (0.10 by default), until `WINMAC_RAM_FREE` is (0.15, or 0.05 above a `WINMAC_RAM_LOW` set alone). On a 24 GB Mac macOS was already compressing about 800 MB a second with 14 % free, and 0.20 and 0.26 brought the wired peak from 13.9 to 12.9 GB and a world frame from 516 to about 490 ms, with more textures given up and made again. |
 | `WINMAC_RELEASE_COPIES=1`, `=host[:<low GB>[:<free GB>]]` | Off unless set. Gives up host copies of title memory that no view or list asked for in 60 frames. `1`: with the host textures, while Wine counts less than `WINMAC_RAM_LOW` free. Wine counts free plus inactive pages, which does not fall as macOS compresses and swaps (about 7 GB "free" on a 48 GB Mac with 0.1 GB really free and 7.4 GB in the compressor). `host`: while macOS counts less than `low` GB available (15 by default) until `free` (`low` + 2) is, by `kern.memorystatus_level` (what `memory_pressure` prints as the free percentage); textures keep Wine's count. Either writes a line every 5 s: the copies and MB given up, copies made again, what the copies that may go hold, and the memory by both counts with the compressor and swap. `host:0` gives nothing up and only writes the line. |
 | `WINMAC_GPU_BUDGET_MB=<MB>` | Sets the budget host textures are kept under, in place of the device's (see "Host textures on Macs with 8 or 16 GB"). |
 | `WINMAC_STREAM_BUDGET=<MB>` | Lowers the title's own budget for streamed textures and geometry to that many MB, with its ten category budgets in the same ratio, so the title drops texture detail itself to fit (`winmac-loader/src/stream_budget.rs`). The title's own is 3977 MB as a Series S and 6236 MB as a Series X; a number at or above it changes nothing, and one too low makes textures load and drop in turn. Only in the build it was written for, where the original bytes match. On native Metal, 2000 measured about 3 fps slower with no memory saved, because Metal textures are allocated whole whatever the title has streamed in. |
@@ -484,33 +1066,39 @@ Each switch is read from the environment when the title starts. "Default" is the
 | Switch | What it does |
 | --- | --- |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty Metal heaps back at once. The launcher sets 45 % of the Mac's memory on Macs with 32 GB or less, with `WINMAC_METAL_MEMLOG=1` (memory logged every 5 s). |
+| `WINMAC_METAL_GOVERNOR=1` | Off unless set; the `16gb` set turns it on. The device's allocated size is looked at once a frame against a target of fifteen sixteenths of the working set macOS recommends (11.10 of 11.84 GiB on a 16 GB Mac). Past it, textures no heap slot shows go after 30 frames, empty heaps are given back at once, and the settings menu refuses a change that resets the frame with less than 1.5 GiB of room (`WINMAC_METAL_RESET_ROOM_MB`). `WINMAC_METAL_GOVERNOR_GB=<n>` names a lower budget. One line a minute (`metal memory governor:`) says the use and how much of it is outside the residency set: title memory wrapped and not used by GPU work yet, which is counted and which no pass can free (3.1 of 11.2 GiB on a 16 GB M5 Air, so the use stays past the target there). |
 | `WINMAC_METAL_TEX_MIP_DROP=<0..3>` | Leaves out the finest levels of large textures. The launcher sets 0 on Macs with 32 GB or less: with the two finest levels left out, characters' skin showed coloured noise where the title copies skin parts into textures missing those levels. |
 | `WINMAC_METAL_TEX_VIEW_LEVELS=1` | **Experimental, off.** A sampled 2D texture is made from the first level its views show, not whole. The title shows a streamed texture whose finest levels are not loaded from the first level that is, and made whole such a texture took 64 times what could be seen of it. With every level kept: texture heaps 1.6 to 1.7 GiB and a device peak of 12.8 GiB against 2.4 GiB and 13.8 GiB with `MIP_DROP=2`, at the same frame rate. The picture is right standing still and a little garbled in motion. |
 | `WINMAC_METAL_LAZY_RESIDENCY=1` | Launcher: on. A title commit of 64 MiB or more is wrapped as steps of 32 MiB that are resident only once something uses them (a lookup of an address in a step, or a page of it named in the page tables). A step nothing uses is not wired, so pages the title never wrote do not exist: 36 to 37 of 93 steps resident and 1.6 GiB less wired (14.1 to 14.3 against 15.9 GiB) in a scripted scene. A step is resident before anything can reach it. `0` turns it off. |
 | `WINMAC_METAL_RESIDENCY_DETACH=1` | Launcher: on. The residency set is not attached to the command queue and is asked to be resident after each of its commits instead. Attached, every submission requires the whole set, and macOS's GPU driver, which adds that to what is wired, tries to free memory at every submission once the set passes half its limit (8.9 GiB on a 24 GB Mac); when it can, it unwires 8 to 12 GiB and wires them again, 100 to 240 ms. Detached, runs had none of those stalls and 18 to 21 frames over 100 ms in place of 140; 0.4 to 1.7 GiB more stays wired. `0` turns it off. |
 | `WINMAC_METAL_RESIDENCY_KEEP=<1 or ms>` | Asks for the residency set to be resident again after each commit, and every so many ms. Launcher: 250, which `WINMAC_PAGER_ARENA` needs (without it macOS dropped 3 GiB of the residency set for seconds, with a black picture meanwhile). |
 | `WINMAC_METAL_COMMIT_LOG=1` | Diagnostics, with `WINMAC_METAL_HITCH_MS`: a line for every commit of the residency set, every submission (its kernel and GPU times) and every bridge call of 5 ms or more, in one clock. It is how the 100 to 240 ms stalls above were traced to macOS's GPU driver freeing 8 to 12 GiB of wired memory in a submission's prepare step and wiring it again (above about 9 GiB wired; `sysctl iogpu.disable_wired_collector=1` does not stop it). |
+| `WINMAC_METAL_HITCH_WAITS=1` | Diagnostics, with `WINMAC_METAL_HITCH_MS`: each long frame's line also gets `waits`, per kind the time all threads together spent in it, the count and the longest one: `pipeline` (a draw waits for its pipeline), `pipeline_build`, `translate`, `gpu` (a wait for a submission before memory is given up), `present_queue`, `submit_flush`, `file_read`. A wait counts in the frame it ends in, so one still running is in a later line; the sums can pass the frame's length. The title's own fence waits are not in it (`WINMAC_FRAME_WAITS=1`). |
 | `WINMAC_METAL_ZERO_SCAN=1` | Diagnostics: once, late in a run, how much of the title memory wired for the GPU was never written (pages that are all zero), with a map by 32 MiB of each large range (2.2 of 7.6 GiB in a scripted scene). With `WINMAC_METAL_HITCH_MS` the frame summary also gets what is wrapped now, by kind. |
 
+With on-card mips, `WINMAC_MIPS_REUSE=1` lets an in-place texture drop detail by narrowing its views. This skips the allocation and copy when retaining the finer levels costs at most 256 KiB per texture. It can raise overall memory use. Compare the mip log's `reused` count, card copies and live bytes on the same route. Off by default.
+
 The launcher's other native Metal memory defaults (`WINMAC_MIPS_ON_CARD`, `WINMAC_METAL_ALIAS_SHARE`, `WINMAC_PAGER_ARENA`, `WINMAC_METAL_TARGET_EVICT`, `WINMAC_METAL_SHADOW_SLABS` and others) are described line by line in `tools/macos/play-main-mac.sh`; residency on 16 GB Macs is measured in [metal/RESIDENCY_16GB.md](metal/RESIDENCY_16GB.md).
+
+`WINMAC_MIPS_DRAIN_MS=4` gives streamed mip commands a soft 4 ms CPU recording budget per frame across submissions. Unset or zero drains everything. A single operation can exceed the budget. The next frame finishes the deferred batch first, and the budget resets after 50 ms if presentation stalls. Check the cumulative deferred operation count and watch for delayed textures and higher staging memory. GPU execution and worker detiling are outside this timer.
 
 ### Native Metal: frame time and diagnostics
 
 | Switch | What it does |
 | --- | --- |
 | `WINMAC_SUBRENDER_WORKERS=<6 to 8>` | Gives the title that many recording threads for its render phases instead of its five (the build it was written for only; it turns the title's async compute off). Launcher: 8 on native Metal. On a 24 GB M5 Pro, in two interleaved pairs: 25.9 against 24.3 fps mean in the world, 60 and 75 % of the 5 s windows at 25 fps or more against 31 %. |
-| `WINMAC_FRAME_WAITS=1` | Diagnostics: counts the title's `Sleep` and wait calls by the place in the title that made them (calls, milliseconds a second, the longest, the threads), in a line every 5 s. It shows which of the title's threads stands waiting for which: with five recording threads, the render thread waited 38 ms of a 58 ms frame for them. |
-| `WINMAC_METAL_HITCH_MS=<n>`, `WINMAC_METAL_HITCH_STACKS=<n>` | Diagnostics for stutter: a line for every frame longer than `n` ms with what stood in it (waits for the change tracking's lock, the bridge's submit, the GPU's time, uploads, pipelines made), and with the second every thread's stack while a frame is overdue, at most that many times. With the first set, a title that stops for good also gets every thread's stack written after 5 s without a frame and again 5 s later. `tools/macos/play-logged.sh <tag>` plays with the first at 100 and keeps the log in `bench-logs/`. |
+| `WINMAC_FRAME_WAITS=1` | Diagnostics: counts the title's `Sleep` and wait calls by the place in the title that made them (calls, milliseconds a second, the longest, the threads), in a line every 5 s. Where a call asked for a time limit the line adds the milliseconds asked for and the longest a call ran past its limit (a late wake). It shows which of the title's threads stands waiting for which: with five recording threads, the render thread waited 38 ms of a 58 ms frame for them. |
+| `WINMAC_METAL_HITCH_MS=<n>`, `WINMAC_METAL_HITCH_STACKS=<n>` | On all Apple families, `present_ms` includes `drawable_wait_ms` (frame generation setup and drawable acquisition). `pipes_left` is the pipeline backlog at entry. Diagnostics for stutter: a line for every frame longer than `n` ms with what stood in it (waits for the change tracking's lock, the bridge's submit, the GPU's time, uploads, pipelines made), and with the second every thread's stack while a frame is overdue, at most that many times. With the first set, a title that stops for good also gets every thread's stack written after 5 s without a frame and again 5 s later. `tools/macos/play-logged.sh <tag>` plays with the first at 100 and keeps the log in `bench-logs/`. |
 | `WINMAC_METAL_GPU_TIMES=1`, `=2`, `=3`, `=4` | Diagnostics for where the GPU time goes: timestamps around every compute and render encoder, printed every 5 s (totals, the five longest encoders, render passes by size, and the compute encoders summed by their first pipeline; the log's "metal: compute pipeline made" lines give each pipeline's program hash). `=2` gives each program an encoder of its own, so the sums are by program. `=3` also describes the first passes on targets 3,000 texels wide or more and says what made a clear of a large target a pass of its own. `=4` prints four whole submissions encoder by encoder, with each one's start and length on the GPU's clock and the copies encoded untimed ahead of it. Indirect dispatches are counted with their own program. At `=2` or above, `0xa8b100` through `0xa8b106` identify the ambient keep, mean, place, gather, raise, air and hold passes in order. |
 | `WINMAC_METAL_DUMP_COMPUTE=<folder>[:<hash>,...]` | Diagnostics: writes the translated container of each compute program a native Metal pipeline is made of (all, or those named by the 16 hex digits the log gives), with its root signature, as `<hash>.compute.dxil`, and what the host binds for it as `<hash>.compute.txt`. `DXC_LIB=<D3DMetal's libdxcompiler.dylib> target/dxc-d3dmetal -dumpbin <file>` disassembles one. |
-| `WINMAC_METAL_BARRIER_GROUPS=1` | Off. The title's barrier groups are read for the textures they name, so a clear waiting for its target's next pass is not run as a pass of its own at every barrier call. Halves the passes on the 3840x2160 back buffer of the menus and loading screens (0.3 ms a frame); nothing measurable in the world, where the back buffer is 1280x720. |
+| `WINMAC_METAL_BARRIER_GROUPS=0` | On. Leaves the title's barrier groups unread, so every group call is a barrier about everything. Read (the default), barrier groups are about the textures they name, so a clear waiting for its target's next pass is not run as a pass of its own at every barrier call. Halves the passes on the 3840x2160 back buffer of the menus and loading screens (0.3 ms a frame); nothing measurable in the world, where the back buffer is 1280x720. |
 
 ### Picture
 
 | Switch | What it does |
 | --- | --- |
 | `WINMAC_UAV_SIZE_LEVEL0=<hash>[,<hash>]` | Makes a size query on a writable image ask for level 0 in the listed programs (16-digit shader hashes, as the log prints them). Default: the title profile's `[shaders]` (the shadow min/max program, which otherwise writes one flat value and gives sun shadows 16x16-tile edges). `=1` does it in every program, which also gave speckles on skin, so the list is the one to use. |
-| `WINMAC_NO_DEPTH_WRITE=<hash>,...` | Graphics pipelines whose pixel shader hash is listed (16 hex digits, comma-separated) get no depth write; the depth test, its function and the stencil stay as the title set them. Each changed pipeline is logged once (`pipeline gets no depth write`, with its pixel and vertex shader and old write mask). Default: the title profile's `[shaders]` (the letterbox bar fill, which writes the nearest depth into the bar rows that the depth of field then reads as the strongest blur). |
+| `WINMAC_NO_DEPTH_WRITE=<hash>,...` | Off by default (opt-in diagnostic switch; `0`, `off`, `false`, or `none` disables). Graphics pipelines whose pixel shader hash is listed (16 hex digits, comma-separated) get no depth write; the depth test, its function and the stencil stay as the title set them. Each changed pipeline is logged once (`pipeline gets no depth write`, with its pixel and vertex shader and old write mask). Previously enabled by default on the letterbox bar fill (`edc1cad8ffb79bc9`), which left cleared far depth under the top letterbox bar and bled outdoor sky/cloud glare into interior cutscenes; pass `WINMAC_NO_DEPTH_WRITE=edc1cad8ffb79bc9` explicitly if diagnosing bar-edge depth-of-field blur. |
 | `WINMAC_EXPOSURE_REALTIME=1` | Launcher: on. The auto-exposure (the exposure program: the title profile's `[shaders] exposure`) steps by the time between the last two presents (clamped to 1/60 to 1 s) instead of the title's timer step, which the title clamps to 1/15 s; at low frame rates that made the eye adapt 5 to 13 times too slowly, so the white after some cuts lasted 11 to 13 s. Only that program's translation changes (its own shader cache entry); the title's timers, rate limits and speed stay as they are. A number of seconds instead of `1` (`0.5`) uses that step every frame, for replays and tests. Logged at start (`WINMAC_EXPOSURE_REALTIME=1: ...`). |
 | `WINMAC_ALPHA_LIGHT=0` or `<scale>` | Off by default; launcher: `0` (rays off only). The ray-traced alpha light volume (32x16x64 R11G11B10_FLOAT, which lights the fog, glass, hair and particles) is cleared (`0`) or multiplied by the scale (`0.25`) by a small compute pass right after each dispatch of the alpha light's spatial filter, the program that writes it last in a frame. Without built acceleration structures every alpha ray misses and takes the sky probe, so indoors the fog carries open-sky light as a bright veil. The volume is found at the program's table place (1, 24). Alpha surfaces lose that ambient light (all of it with `0`). `1` and `off` change nothing. Logged at start and at the first pass (`WINMAC_ALPHA_LIGHT: first pass ...`). |
 | `WINMAC_RAY_SKIP=activate,shadow` | Off by default; launcher: `activate,shadow` (`rays.sh` sets `0`). In frames where the title's acceleration-structure builder is held back (every frame unless `WINMAC_BVH_BUILDER=1` lets it run), leaves out the dispatches of ray passes that read structures that were never built: the screen probes' ray activation (pink and orange noise indoors and glowing hair in tile blocks without it) and the local lights' shadow rays (white radial rays and tile flashes). Their pipelines are still made. `resolve`, `activate` and `shadow` name single parts and combine with commas; `1` is `resolve,activate`; `0`, `off` or unset leave nothing out. Logged at start and with each frame line (dispatches left out per frame). |
@@ -523,7 +1111,7 @@ All of these are off by default and only log; they change nothing else.
 | Switch | What it does |
 | --- | --- |
 | `WINMAC_DEPTH_TOUCH_LOG=1` | Logs three console list calls that never reach the host, once per frame for each call and resource: `DiscardResource` (0x1b8) of a depth texture or of an object that is not WinMac's, the unknown method 0x470 and the pixel shader depth order call, these two with their raw arguments. A resource is named by its description and host texture address, and also as `#N` while a frame is being recorded. At most 64 lines per call and frame. |
-| `WINMAC_MASK_COUNT=1` | Counts the newer lists' method 0x470, which the title uses as a per-draw sample mask (16 bits for each pixel of a 2x2 quad; all ones is full; 25/50/75 % masks in complementary pairs for its dithered level-of-detail fades) and which is ignored today. Each list's mask is tracked (full again when the list is created or reset), and each draw is counted under it. One line at each frame line (every 5 s), all per frame: 0x470 calls, each value with its calls and draws, the draws under non-full masks (and those before a list's first 0x470), and the 10 pipelines (pixel/vertex or mesh shader hash) with the most draws under non-full masks. While on, each 0x470, pipeline change and draw takes one lock. |
+| `WINMAC_MASK_COUNT=1` | Counts the newer lists' method 0x470, which the title uses as a per-draw sample mask (16 bits for each pixel of a 2x2 quad; all ones is full; 25/50/75 % masks in complementary pairs for its dithered level-of-detail fades) and which is ignored for rendering today. Counts recorded direct, indexed and mesh draws under each list's current mask, with a full mask at creation and reset. Each recognized graphics `ExecuteIndirect` counts once regardless of how many GPU draws run. Compute dispatches are excluded. Both backends log one line with their frame summary (about every 5 s), using the summary's frame count: 0x470 calls and draws per mask value, draws under non-full masks, draws before a list's first 0x470, and up to 10 shader-hash pairs ranked by draws under non-full masks. |
 | `WINMAC_RENDER_SIZE_LOG=1` | Counts every draw and mesh dispatch by viewport 0's size, the size of the target it draws into (depth target if bound, else the first render target), whether colour and depth are bound, and the upscaler program it runs (a container whose program name holds `Upscale`; each such name is logged once with its hash). Every 5 s one line for the frames presented since (4 frames settle): per frame the scene pass (the viewport with the most draws that has colour and depth bound and no upscaler) and how its size spread over the frames, each upscaler's viewport and target, and the 10 largest shares of all draws by size. Shows whether the title's dynamic resolution draws a smaller viewport into its 2560x1440 targets (Series X). Counts are kept per list and handed over on a new frame, reset or release. |
 | `WINMAC_HALVES_REPORT=<hash>,...` or `all` | Translates the listed programs again, past the shader cache, and logs one `halves report` line each: whether the wave64 program kept the walked form (`form=walk`, exact), a lockstep form, or the program as it stands (`form=form`), and for the last how many reads across the 32-lane halves are answered by the reader's own half (an approximation, by reason) and why the walk did not apply. |
 
@@ -536,6 +1124,7 @@ All of these are off by default and only log; they change nothing else.
 | `WINMAC_STEP_OVER=pool` | Steps over the title's "no free element" traps: an `int3` followed by `xor r, r`, the shape of a full fixed-size pool's allocator, whose caller then gets the NULL it already checks for. The measured title hits one (the instance lists' pool) about 20 minutes into the opening when frames take seconds. A list of hex offsets also works. |
 | `WINMAC_WINE_ADDR=1` | Keeps WinMac's own large mappings away from the addresses Wine searches for thread stacks (see "`ntdll-skip-host-mappings.patch`"). |
 | `WINMAC_WINE_XBOX_BLE=1` | A build-time switch for `setup.sh` / `tools/macos/build-crossover-wine.sh`: adds `tools/macos/patches-optional/winebus-xbox-ble.patch`, which lists the Xbox One S and Elite 2 Bluetooth LE product IDs (`0x0b20`, `0x0b22`) as Xbox gamepads in winebus, for a controller that connects but gives the title no input. Rebuilds winebus; not tested against a Wine source tree. To drop it again, remove `target/crossover` and run setup without the switch. |
+| `WINMAC_WINE_GAME_MODE=1` | A build-time switch as above: adds `tools/macos/patches-optional/ntdll-game-bundle.patch`, which starts Wine's processes from an app bundle that names a game, so that macOS can turn Game Mode on while the title is full screen. `WINMAC_GAME_MODE=0` goes back to the plain loader for one run. Rosetta only: the native ARM64 loader is signed by others and stays as it is. Adapted from earlier GPL-3.0-or-later projects (see NOTICE); on an M5 Pro (Apple family 10) no change in frame rate; not measured on other families. macOS keeps a shader cache of its own for the bundle, so the first start with it can stand still for several seconds as the world loads (7.7 s on the M5 Pro). To drop it again, remove `target/crossover` and run setup without the switch. |
 
 ### Windows and sound
 
@@ -543,12 +1132,14 @@ All of these are off by default and only log; they change nothing else.
 | --- | --- |
 | `WINMAC_WINDOW_SECONDARY=1` | Opens the title's window on the only non-primary display. |
 | `WINMAC_WINDOW_SECONDARY=x,y` | Opens the title's window on the display that holds the desktop point `x,y`, for layouts with more than one extra display (a Sidecar iPad beside two monitors, say). |
-| `WINMAC_AUDIO_FOLLOW_DEFAULT=0` | Pins each playback stream to the output device that was the default when it started, as CrossOver's Wine does, instead of following the Mac's default output when it changes (EarPods, AirPods, speakers). See "`coreaudio-follow-default-output.patch`". |
+| `WINMAC_AUDIO_FOLLOW_DEFAULT=0` | Pins each playback stream to the output device that was the default when it started, as CrossOver's Wine does, instead of following the Mac's default output when it changes (EarPods, AirPods, speakers). See "`coreaudio-follow-default-output.patch`" and "`coreaudio-vanished-output.patch`". |
 | `WINMAC_AUDIO_PRIORITY=0` | Leaves the title's mixer and the audio decoder threads at the priority they start with. By default on native Metal (`tools/macos/play-main-mac.sh` sets `1`) the mixer goes on macOS's real-time policy and the decoders to high priority; `WINMAC_AUDIO_RT=0` keeps the mixer off the real-time policy. With other programs busy on every core of a 15-core M5 Pro the mixer made 90 to 150 of its 187.5 blocks a second without it, and 186 to 188 with it and `WINMAC_PROCESS_PRIORITY` together (either alone: 95 to 165). |
 | `WINMAC_PROCESS_PRIORITY=0` | Leaves the process at normal priority. By default on native Metal it runs above normal and out of the efficiency mode. No frame rate or GPU time difference was measured without other load. |
 | `WINMAC_AUDIO_CUSHION_MS=<ms>` | A reserve of 1 to 100 ms in front of CoreAudio for the title's output stream, off unless set (`coreaudio-underrun-cushion.patch` above). Needs the Wine built by `./setup.sh` with that patch. |
+| `WINMAC_SPATIAL_QUEUE=1` | Try adaptive buffering for 48 kHz static float objects. Adds latency. See Experimental adaptive output above. |
 | `WINMAC_AUDIO_DIAG=1` | Diagnostics for sound: `audio diag` (mixer rate and gaps, decode time), `spatial audio diag` (full buffers) and, with the patched Wine, `winmac_coreaudio: ... ran dry` lines. The table under `coreaudio-underrun-cushion.patch` says how to read them. |
 | `WINMAC_METALFX_PREWARM=0` | Makes no MetalFX temporal scaler in the background at the first present. By default the one the last start used is made then (its key is kept as `temporal-scaler.key` beside the Metal shader cache), so the first upscale in the world does not wait for it; `<render size>,<output size>` names one instead (`docs/tuning.md`). |
+| `WINMAC_APP=1` | Runs the title as its own Mac app, marked as a game, not as the bare `wine` binary. macOS then turns Game Mode on while the game is in full screen (the green window button) and off after it. Checked on an M3 Max only (Apple family 9, macOS 27.2): with the title on native ARM64 Wine, and with a Wine window on Rosetta. Its effect on frame rate and controller latency is not measured. `WINMAC_APP_NAME` names the app (default "WinMac Game"; no slash, and no dot at the start). Its icon is the logo in your own game folder, or the image `WINMAC_APP_ICON` names. Screen recording, permission lists and automation tools can then select the game by itself. With Rosetta Wine the app is `target/WinMac Game.app`, with its own Dock icon and bundle identifier (`local.winmac.game`). With native ARM64 Wine it is a copy of the signed loader in `target/game-app-arm64`, which keeps the identifier it is signed with. That needs a loader without an `Info.plist` file, as CrossOver Preview's is. The loader `setup-arm64.sh` downloads by default and one you signed yourself have such a file, which their signature covers: they work only if it already names a games category (the downloaded one was not checked), and then start as they are, without the name and the icon set here. `tools/macos/game-app.sh` makes both, mostly of links, and the installed Wine is not changed. Each start brings it in line with the Wine chosen, so do not run two different Wines from one checkout at the same time with it. Where it cannot be made, or `WINE` names a program other than that Wine's `bin/wine`, the log says so and the game runs from plain Wine. **Settings → Game → Game as its own app** in WinMac.app sets it. `WINMAC_WINE_GAME_MODE=1` above is another way to Game Mode, built into Wine and for Rosetta only; the two were not tested together. |
 | `WINMAC_SILENT_AUDIO=1` | Routes title playback to WinMac's silent spatial-audio endpoint even when the host has an active output device, keeping the title's playback clock running during muted or automated runs. Hosts without an active render device use the silent endpoint automatically. |
 
 ## Checks against your own copy of the Microsoft GDK

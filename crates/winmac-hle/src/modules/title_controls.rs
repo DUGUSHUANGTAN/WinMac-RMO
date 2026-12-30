@@ -2,8 +2,7 @@
 //! preferred base `0x140000000`; the image's BLAKE3 hash is checked): whether the player is at the wheel of a car,
 //! boat or bike, whether the weapon wheel is up, and a direct 1:1 mouse camera.
 //!
-//! Ported (reduced) from LARP (github.com/larpcity/larp, `crates/larp-hle/src/vehicle.rs` and `mousehook.rs`,
-//! GPL-3.0-or-later), which ported them from Darner (GPL-3.0, TrustNo1).
+//! Ported (reduced) from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! On any other build nothing is read or hooked: the keys act as on foot and the mouse drives the right stick.
 //! It also sees whether the map is open and can keep a vehicle's camera from re-centring.
@@ -24,14 +23,49 @@ pub(crate) struct Title {
     pub playing: bool,
 }
 
-/// Turns the reads and the mouse look hook on, if the executable hash matches.
+/// How long a seat outlives a read that misses it, in µs. The misses seen in play last 130 to 200 ms; on the on-foot
+/// keys the mouse buttons are the triggers, which a vehicle takes as gas and brake.
+#[cfg(any(windows, test))]
+const SEAT_HOLD_US: u64 = 400_000;
+
+/// The player's seat (`Some(true)` an aircraft's), kept through reads that miss it for a moment.
+#[cfg(any(windows, test))]
+struct SeatHold {
+    seat: Option<bool>,
+    /// When the reads in play began to miss the seat.
+    missed: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl SeatHold {
+    const fn new() -> Self {
+        Self { seat: None, missed: None }
+    }
+
+    /// The seat to act on at `now`. `read` is this poll's read, `None` while a menu or the map is up: no seat is
+    /// acted on there, but the last one is kept, so play goes on with it if the first reads after it miss.
+    fn update(&mut self, read: Option<Option<bool>>, now: u64) -> Option<bool> {
+        let Some(read) = read else {
+            self.missed = None;
+            return None;
+        };
+        if read.is_some() {
+            *self = Self { seat: read, missed: None };
+        } else if now.saturating_sub(*self.missed.get_or_insert(now)) >= SEAT_HOLD_US {
+            self.seat = None;
+        }
+        self.seat
+    }
+}
+
+/// Turns the reads and the mouse look hook on, if the image is the supported build's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 #[cfg(windows)]
-pub unsafe fn install(blake3_hex: &str, base: usize) {
+pub unsafe fn install(base: usize) {
     // SAFETY: the caller's promise.
-    unsafe { image::install(blake3_hex, base) }
+    unsafe { image::install(base) }
 }
 
 #[cfg(windows)]
@@ -54,10 +88,7 @@ mod image {
 
     use winmac_loader::callhook::{self, Regs};
 
-    use super::Title;
-
-    /// The first 16 hex digits of the supported executable's BLAKE3 hash.
-    const CONTROLS_HASH_PREFIX: &str = "b99f876b74d4a77f";
+    use super::{SeatHold, Title};
 
     const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
     const USER_PAUSE: usize = 0x0abb_e2e0;
@@ -72,7 +103,7 @@ mod image {
     const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
     /// The call that makes the main viewport from a camera frame (`rdx`), and its target; the frame's vertical
-    /// field of view in degrees. From LARP's `fov.rs`.
+    /// field of view in degrees.
     const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
     const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
     const FRAME_FOV: usize = 0x50;
@@ -145,6 +176,7 @@ mod image {
     static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
     static LAST_MAP_US: AtomicU64 = AtomicU64::new(0);
     static DRIVING: AtomicBool = AtomicBool::new(false);
+    static SEAT: Mutex<SeatHold> = Mutex::new(SeatHold::new());
     static CAM_DX: AtomicI32 = AtomicI32::new(0);
     static CAM_DY: AtomicI32 = AtomicI32::new(0);
     static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
@@ -184,8 +216,13 @@ mod image {
 
     /// # Safety
     /// `base` is the mapped title image and no title thread runs yet.
-    pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
-        if !blake3_hex.to_ascii_lowercase().starts_with(CONTROLS_HASH_PREFIX) {
+    pub(super) unsafe fn install(base: usize) {
+        // The map update's first bytes say whether the addresses here are this image's.
+        let known = MAP_UPDATE_ENTRY + MAP_UPDATE_PROLOGUE.len() <= image_size(base)
+            // SAFETY: inside the mapped image, checked on the line above.
+            && unsafe { std::slice::from_raw_parts((base + MAP_UPDATE_ENTRY) as *const u8, MAP_UPDATE_PROLOGUE.len()) }
+                == MAP_UPDATE_PROLOGUE;
+        if !known {
             tracing::warn!("controls: unrecognized executable, skipping driving keys and direct mouse look");
             return;
         }
@@ -343,11 +380,12 @@ mod image {
             let playing = in_play(base);
             if playing && !map {
                 log_hud(base);
-                (true, seat(base), wheel_shown(base), unarmed(base))
+                (true, Some(seat(base)), wheel_shown(base), unarmed(base))
             } else {
                 (playing, None, false, false)
             }
         };
+        let seat = SEAT.lock().unwrap_or_else(|e| e.into_inner()).update(seat, now_us());
         WHEEL_OPEN.store(wheel, Ordering::Relaxed);
         if DRIVING.swap(seat.is_some(), Ordering::Relaxed) != seat.is_some() {
             tracing::info!(
@@ -829,5 +867,56 @@ mod image {
                 ((comp + 0x1714) as *const u32).read_unaligned() == WEAPON_UNARMED_HASH
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SEAT_HOLD_US, SeatHold};
+
+    const CAR: Option<bool> = Some(false);
+    const PLANE: Option<bool> = Some(true);
+
+    #[test]
+    fn a_short_miss_keeps_the_seat() {
+        let mut hold = SeatHold::new();
+        assert_eq!(hold.update(Some(CAR), 1_000), CAR);
+        assert_eq!(hold.update(Some(None), 10_000), CAR);
+        assert_eq!(hold.update(Some(None), 200_000), CAR);
+        assert_eq!(hold.update(Some(CAR), 210_000), CAR);
+        // A later miss has the whole time again.
+        assert_eq!(hold.update(Some(None), 500_000), CAR);
+        assert_eq!(hold.update(Some(None), 500_000 + SEAT_HOLD_US - 1), CAR);
+    }
+
+    #[test]
+    fn getting_out_ends_the_seat_after_the_hold() {
+        let mut hold = SeatHold::new();
+        hold.update(Some(PLANE), 0);
+        assert_eq!(hold.update(Some(None), 10), PLANE);
+        assert_eq!(hold.update(Some(None), 10 + SEAT_HOLD_US), None);
+        assert_eq!(hold.update(Some(None), 20 + SEAT_HOLD_US), None);
+    }
+
+    #[test]
+    fn menus_have_no_seat_and_play_goes_on_with_the_last_one() {
+        let mut hold = SeatHold::new();
+        hold.update(Some(CAR), 0);
+        hold.update(Some(None), 100);
+        // However long the pause, the hold starts with the first miss after it.
+        assert_eq!(hold.update(None, 200), None);
+        assert_eq!(hold.update(None, 60_000_000), None);
+        assert_eq!(hold.update(Some(None), 60_000_100), CAR);
+        assert_eq!(hold.update(Some(None), 60_000_100 + SEAT_HOLD_US), None);
+    }
+
+    #[test]
+    fn a_seat_read_is_taken_at_once_and_on_foot_stays_on_foot() {
+        let mut hold = SeatHold::new();
+        assert_eq!(hold.update(Some(None), 0), None);
+        assert_eq!(hold.update(None, 10), None);
+        assert_eq!(hold.update(Some(None), 20), None);
+        assert_eq!(hold.update(Some(CAR), 30), CAR);
+        assert_eq!(hold.update(Some(PLANE), 40), PLANE);
     }
 }

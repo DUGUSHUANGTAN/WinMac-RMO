@@ -115,7 +115,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(any(windows, test))]
 mod bands;
@@ -394,11 +394,26 @@ struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
+/// Lock-free mirror of `MIPS.store.kept_bytes` updated on every write-lock exit.
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn sync_kept_bytes(m: &Mips) {
+    KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Mips::default);
+    let r = f(m);
+    sync_kept_bytes(m);
+    r
+}
+
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
+    f(g.as_ref())
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -418,7 +433,7 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this are recorded ahead of it, and the slots showing the handle are
     /// written again by the GPU after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    Shows { handle: u64, first: u32, hosted: Arc<Hosted> },
 }
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
@@ -437,10 +452,34 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Return unrecorded operations ahead of any new arrivals. In particular
+/// a texture exchange must never pass the uploads or copies that fill it.
+pub(crate) fn put_back(mut tail: Vec<Op>) {
+    let mut pending = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    tail.append(&mut *pending);
+    *pending = tail;
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
+}
+
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
@@ -600,9 +639,9 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
-        Err(_) => true,
+    with_mips_read(|m| match m.map(|m| mip_record_ref(m, handle)) {
+        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        _ => true,
     })
 }
 
@@ -708,7 +747,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -775,7 +814,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = mipcard::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if mipcard::desc_key(resource) != r.key {
@@ -831,7 +870,10 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
+    let found = with_mips_read(|m| {
+        let Some(m) = m else {
+            return Some(Destination::Title);
+        };
         let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
@@ -1309,7 +1351,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
-        if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
+        if r.shown.as_ref().is_some_and(|(first, _, h)| *first == c.first && Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted);
             return;
         }
@@ -1338,6 +1380,21 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
+        return;
+    }
+    // A shrink needs no writes. Keep the original cache hold (and key) until
+    // replacement or release. Growth still gets a separate destination since
+    // the old texture can be shared and its reads can finish out of order.
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if c.new.0 == c.new.1 && r.range.kind == Kind::InPlace && r.shown_whole
+        && *REUSE.get_or_init(|| std::env::var("WINMAC_MIPS_REUSE").as_deref() == Ok("1"))
+        && let Some((first, _, old)) = &r.shown
+        && reuse_shrink(*first, c.first, old.bytes(), hosted.bytes())
+    {
+        let old = old.clone();
+        exchange(handle, r, c.first, shape.clone(), old.clone(), Vec::new());
+        r.shown = Some((c.first, shape, old));
+        add(REUSED, 1);
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
@@ -1397,6 +1454,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
+// Compare with the original allocation on every shrink, including consecutive ones.
+fn reuse_shrink(first: u32, next: u32, allocated: Option<u64>, requested: Option<u64>) -> bool {
+    first < next && matches!((allocated, requested), (Some(a), Some(b)) if a >= b && a - b <= 256 << 10)
+}
+
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
 /// from now on, after `ops`: the registry's entry and the ops under the
 /// queue's lock, so a drain takes both or neither (its making of the
@@ -1405,7 +1467,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`mipcard::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, first, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     mipcard::handle_shows(handle, r.key, first, shape, hosted);
@@ -1431,7 +1493,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -1470,6 +1532,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Last frame a non-pressure (`over == 0`) headroom shrink ran, so `GRAVE`
+    /// clears and `governor::look()` sees the reclaimed bytes before shrinking again.
+    shrink_at: Option<u64>,
 }
 
 impl Store {
@@ -1553,19 +1618,38 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked != Some(frame) {
+        #[cfg(not(windows))]
+        let (target, room, over) = (0, 0, 0);
+        #[cfg(windows)]
+        let (target, room, over) = {
+            let figs = crate::metal::governor::figures();
+            (
+                figs.map_or(0, |f| f.target()),
+                figs.map_or(0, |f| f.room()),
+                crate::metal::governor::over(),
+            )
+        };
+        if over > 0 || self.looked != Some(frame) {
             self.looked = Some(frame);
-            #[cfg(not(windows))]
-            let target = 0;
-            #[cfg(windows)]
-            let target = crate::metal::governor::figures().map_or(0, |f| f.target());
-            self.limit = kept_limit(target, kept_cap());
+            let headroom = kept_headroom_max();
+            let desired = kept_limit_for_headroom(target, kept_cap(), over, room, self.kept_bytes, headroom);
+            let (next_limit, next_shrink) = pace_headroom_limit(
+                self.limit,
+                desired,
+                over,
+                headroom.is_some(),
+                frame,
+                self.shrink_at,
+            );
+            self.limit = next_limit;
+            self.shrink_at = next_shrink;
         }
         self.trim_to_limit(frame);
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.kept_bytes > self.limit {
+        let limit = active_pressure_floor(self.limit);
+        while self.kept_bytes > limit {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -1590,6 +1674,110 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+/// Reduces the kept-mip ceiling only by the current governor excess (`over`),
+/// matching `evict_unused`'s excess-only eviction policy instead of clearing
+/// the entire cache to zero on minor over-target excursions. Still reaches
+/// zero once `over` meets or exceeds the ceiling.
+fn kept_limit_under_pressure(target: u64, cap: Option<u64>, over: u64) -> u64 {
+    kept_limit(target, cap).saturating_sub(over)
+}
+
+/// Default ceiling cap for `WINMAC_KEPT_MIPS_HEADROOM=1` (2 GiB).
+const HEADROOM_DEFAULT_MAX: u64 = 2048 << 20;
+/// Minimum headroom preserved under the governor target so frame resets and
+/// streaming spikes retain room without triggering governor eviction (1.5 GiB).
+const HEADROOM_RESERVE: u64 = 1536 << 20;
+/// Maximum bytes trimmed per non-pressure (`over == 0`) headroom shrink step so
+/// transient streaming dips cannot trigger a multi-gigabyte eviction cliff.
+const HEADROOM_SHRINK_STEP: u64 = 64 << 20;
+/// Frames to wait between non-pressure headroom shrink steps (exceeds
+/// `GRAVE_FRAMES = 3` so reclaimed textures actually free and update `room`).
+const HEADROOM_SHRINK_COOLDOWN: u64 = 4;
+
+/// With `WINMAC_KEPT_MIPS_HEADROOM`, expands the kept-mip ceiling smoothly up
+/// to `headroom_max` when the governor reports ample spare memory below target,
+/// while preserving [`HEADROOM_RESERVE`]. When `over > 0`, trims proportionally
+/// from the active headroom level instead of cliff-dropping straight to `base`.
+/// Uses `room + kept_bytes` (headroom excluding kept mips themselves) so the
+/// ceiling does not oscillate as the cache fills.
+fn kept_limit_for_headroom(
+    target: u64,
+    cap: Option<u64>,
+    over: u64,
+    room: u64,
+    kept_bytes: u64,
+    headroom_max: Option<u64>,
+) -> u64 {
+    let base = kept_limit(target, cap);
+    if base == 0 || target == 0 {
+        return base.saturating_sub(over);
+    }
+    let Some(max_bytes) = headroom_max else {
+        return base.saturating_sub(over);
+    };
+    if over > 0 {
+        let active = kept_bytes.min(max_bytes).max(base);
+        return active.saturating_sub(over);
+    }
+    let avail = room.saturating_add(kept_bytes);
+    let dynamic = avail.saturating_sub(HEADROOM_RESERVE).min(max_bytes);
+    base.max(dynamic)
+}
+
+/// Paces downward adjustments of the headroom ceiling while `over == 0`:
+/// limits each shrink to [`HEADROOM_SHRINK_STEP`] and waits
+/// [`HEADROOM_SHRINK_COOLDOWN`] frames so evicted textures clear `GRAVE` and
+/// `governor::look()` observes the freed memory before shrinking again
+/// (preventing a positive-feedback eviction spiral). Upward changes and real
+/// over-target pressure (`over > 0`) apply immediately.
+fn pace_headroom_limit(
+    prev_limit: u64,
+    desired: u64,
+    over: u64,
+    headroom_on: bool,
+    frame: u64,
+    shrink_at: Option<u64>,
+) -> (u64, Option<u64>) {
+    if !headroom_on || over > 0 || prev_limit == 0 || desired >= prev_limit {
+        return (desired, None);
+    }
+    if shrink_at.is_some_and(|at| frame.saturating_sub(at) < HEADROOM_SHRINK_COOLDOWN) {
+        return (prev_limit, shrink_at);
+    }
+    let next = desired.max(prev_limit.saturating_sub(HEADROOM_SHRINK_STEP));
+    (next, Some(frame))
+}
+
+/// `WINMAC_KEPT_MIPS_HEADROOM`: off unless set (`1` allows up to 2048 MiB, or
+/// a MiB cap `>= 128`). Expands kept mip levels when the Metal governor reports
+/// headroom past [`HEADROOM_RESERVE`].
+fn kept_headroom_max() -> Option<u64> {
+    static MAX: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_kept_headroom(std::env::var("WINMAC_KEPT_MIPS_HEADROOM").ok().as_deref());
+        if let Some(bytes) = max {
+            tracing::info!(
+                mb = bytes >> 20,
+                reserve_mb = HEADROOM_RESERVE >> 20,
+                "kept mip levels: headroom-scaled ceiling up to this limit (WINMAC_KEPT_MIPS_HEADROOM)"
+            );
+        }
+        max
+    })
+}
+
+fn parse_kept_headroom(value: Option<&str>) -> Option<u64> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    if raw == "1" {
+        return Some(HEADROOM_DEFAULT_MAX);
+    }
+    let mb: u64 = raw.parse().ok()?;
+    (mb >= 128).then(|| mb.min(1 << 20) << 20)
+}
+
 /// `WINMAC_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1609,7 +1797,11 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{
+        HEADROOM_DEFAULT_MAX, HEADROOM_SHRINK_COOLDOWN, HEADROOM_SHRINK_STEP, kept_limit,
+        kept_limit_for_headroom, kept_limit_under_pressure, pace_headroom_limit, parse_kept_cap,
+        parse_kept_headroom,
+    };
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1618,6 +1810,24 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn pressure_trim_reduces_ceiling_only_by_excess() {
+        const MIB: u64 = 1 << 20;
+        let target = 11_366 * MIB; // ~11.10 GiB on a 16 GB Mac
+        let cap = Some(320 * MIB);
+        // No excess: preserves full explicit cap and automatic target/24 cap.
+        assert_eq!(kept_limit_under_pressure(target, cap, 0), 320 * MIB);
+        assert_eq!(kept_limit_under_pressure(7680 * MIB, None, 0), 320 * MIB);
+        // Mild excess trims only the oldest excess bytes, preserving hot mips.
+        assert_eq!(kept_limit_under_pressure(target, cap, 64 * MIB), 256 * MIB);
+        assert_eq!(kept_limit_under_pressure(target, cap, 200 * MIB), 120 * MIB);
+        assert_eq!(kept_limit_under_pressure(7680 * MIB, None, 100 * MIB), 220 * MIB);
+        // Heavy excess still reaches zero cleanly without underflow.
+        assert_eq!(kept_limit_under_pressure(target, cap, 320 * MIB), 0);
+        assert_eq!(kept_limit_under_pressure(target, cap, 500 * MIB), 0);
+        assert_eq!(kept_limit_under_pressure(target, cap, u64::MAX), 0);
     }
 
     #[test]
@@ -1631,20 +1841,122 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn headroom_scaling_expands_safely_and_does_not_oscillate() {
+        const MIB: u64 = 1 << 20;
+        let target = 15_340 * MIB; // ~14.98 GiB on an 18 GB Mac
+        let cap = Some(320 * MIB);
+        let max = Some(HEADROOM_DEFAULT_MAX);
+
+        // Off (None): identical to fixed limit.
+        assert_eq!(kept_limit_for_headroom(target, cap, 0, 3500 * MIB, 500 * MIB, None), 320 * MIB);
+
+        // Explicit 0 disables the cache even when headroom scaling is on.
+        assert_eq!(kept_limit_for_headroom(target, Some(0), 0, 4000 * MIB, 0, max), 0);
+
+        // Plenty of headroom (other_used ~11.8 GiB => avail 3200 MiB): leaves 1536 MiB reserve => 1664 MiB.
+        let lim_empty = kept_limit_for_headroom(target, cap, 0, 3200 * MIB, 0, max);
+        let lim_full = kept_limit_for_headroom(target, cap, 0, 1536 * MIB, 1664 * MIB, max);
+        assert_eq!(lim_empty, 1664 * MIB);
+        assert_eq!(lim_full, 1664 * MIB, "invariant as kept_bytes fills up");
+
+        // Very large headroom clamps at headroom_max (2048 MiB).
+        assert_eq!(kept_limit_for_headroom(target, cap, 0, 5000 * MIB, 0, max), 2048 * MIB);
+
+        // Tight 16 GB headroom (< 1536 MiB available) stays at base floor and shrinks under pressure.
+        assert_eq!(kept_limit_for_headroom(11_366 * MIB, cap, 0, 300 * MIB, 200 * MIB, max), 320 * MIB);
+        assert_eq!(kept_limit_for_headroom(11_366 * MIB, cap, 100 * MIB, 0, 320 * MIB, max), 220 * MIB);
+        assert_eq!(kept_limit_for_headroom(11_366 * MIB, cap, 500 * MIB, 0, 320 * MIB, max), 0);
+
+        // Minor over-target excursion trims proportionally from active kept_bytes instead of
+        // cliff-dropping straight from 2048 MiB down to the 320 MiB base cap.
+        assert_eq!(kept_limit_for_headroom(target, cap, 64 * MIB, 0, 2026 * MIB, max), 1962 * MIB);
+        assert_eq!(kept_limit_for_headroom(target, cap, 2500 * MIB, 0, 2026 * MIB, max), 0);
+    }
+
+    #[test]
+    fn headroom_shrink_is_paced_under_target_and_immediate_over_target() {
+        const MIB: u64 = 1 << 20;
+        let prev = 2048 * MIB;
+        let low = 500 * MIB;
+
+        // Under target (over == 0): slews down by at most HEADROOM_SHRINK_STEP, then waits cooldown.
+        let (lim1, sh1) = pace_headroom_limit(prev, low, 0, true, 100, None);
+        assert_eq!(lim1, prev - HEADROOM_SHRINK_STEP);
+        assert_eq!(sh1, Some(100));
+
+        // Within cooldown: holds steady so GRAVE can release and governor room updates.
+        let (lim2, sh2) = pace_headroom_limit(lim1, low, 0, true, 100 + HEADROOM_SHRINK_COOLDOWN - 1, sh1);
+        assert_eq!(lim2, lim1);
+        assert_eq!(sh2, Some(100));
+
+        // After cooldown: steps down one more slice.
+        let (lim3, sh3) = pace_headroom_limit(lim2, low, 0, true, 100 + HEADROOM_SHRINK_COOLDOWN, sh2);
+        assert_eq!(lim3, lim1 - HEADROOM_SHRINK_STEP);
+        assert_eq!(sh3, Some(100 + HEADROOM_SHRINK_COOLDOWN));
+
+        // Upward recovery applies immediately and clears cooldown.
+        let (lim4, sh4) = pace_headroom_limit(lim3, 2048 * MIB, 0, true, 105, sh3);
+        assert_eq!(lim4, 2048 * MIB);
+        assert_eq!(sh4, None);
+
+        // Real over-target pressure (over > 0) bypasses cooldown immediately.
+        let (lim5, sh5) = pace_headroom_limit(prev, 1900 * MIB, 148 * MIB, true, 101, Some(100));
+        assert_eq!(lim5, 1900 * MIB);
+        assert_eq!(sh5, None);
+    }
+
+    #[test]
+    fn headroom_switch_parses_off_default_and_explicit_mb() {
+        assert_eq!(parse_kept_headroom(None), None);
+        assert_eq!(parse_kept_headroom(Some("")), None);
+        assert_eq!(parse_kept_headroom(Some("0")), None);
+        assert_eq!(parse_kept_headroom(Some("64")), None);
+        assert_eq!(parse_kept_headroom(Some("1")), Some(HEADROOM_DEFAULT_MAX));
+        assert_eq!(parse_kept_headroom(Some(" 1536 ")), Some(1536 << 20));
+    }
 }
-fn trim_on_submission(store: &Mutex<Option<Mips>>, misses: &AtomicU64) {
-    let mut guard = match store.try_lock() {
+fn trim_on_submission(store: &RwLock<Option<Mips>>, misses: &AtomicU64) {
+    let mut guard = match store.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             if misses.fetch_add(1, Relaxed) < 3 {
                 return;
             }
-            store.lock().unwrap_or_else(|error| error.into_inner())
+            store.write().unwrap_or_else(|error| error.into_inner())
         }
     };
     misses.store(0, Relaxed);
-    guard.get_or_insert_with(Mips::default).store.trim();
+    let m = guard.get_or_insert_with(Mips::default);
+    m.store.trim();
+    if std::ptr::eq(store, &MIPS) {
+        sync_kept_bytes(m);
+    }
+}
+
+/// Trims kept mip textures by the Metal memory governor's current excess
+/// (`over` bytes past target) without clearing the whole cache on minor
+/// excursions. Non-blocking on the presenting thread (`try_write`).
+#[cfg(windows)]
+pub(crate) fn trim_for_pressure(target: u64, over: u64) {
+    if KEPT_BYTES.load(Relaxed) == 0 || over == 0 {
+        return;
+    }
+    let mut guard = match MIPS.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(m) = guard.as_mut() {
+        let frame = crate::frame::current();
+        m.store.looked = Some(frame);
+        m.store.limit = kept_limit_for_headroom(target, kept_cap(), over, 0, m.store.kept_bytes, kept_headroom_max());
+        m.store.shrink_at = None;
+        m.store.trim_to_limit(frame);
+        sync_kept_bytes(m);
+    }
 }
 
 /// The store's look at the card's memory once a drain
@@ -1707,10 +2019,14 @@ fn compare(check: &Check, handle: u64, hashes: &[((u32, u32), u64)]) {
 
 
 // ---------------------------------------------------------------------------
-// Loaded handles: stage two of the port, not built. The front end's
-// replacements of the loaded textures' functions are ported and are not
-// placed (`apps/winmac` `mips.rs`, `install`), so none of these is reached
-// in a run; each answers that there is no loaded handle.
+// Loaded textures. A loaded handle in the sense of a streamed one (a name
+// for a texture on the card alone) is not built. With `WINMAC_DIRECT_TEXTURES`
+// (`crate::metal::direct`) the front end's replacements of the loaded
+// textures' functions are placed all the same (`apps/winmac` `mips.rs`,
+// `install`), and what stands in a handle's place is the texture's own
+// address: it "is loaded" while its bytes there are in the GPU's order, and
+// the title's processor readers are then served from here. Every other
+// loaded texture answers no, and the title's own way is taken.
 
 /// A loaded texture at its place (`tex_init_loaded_q`): what
 /// [`hand_out_loaded`] takes.
@@ -1733,44 +2049,105 @@ pub struct Loaded {
 /// A loaded handle's own part of its record (stage two: never made).
 struct Loading;
 
-/// Stage two, not built: no handle (0), said once.
+/// Whether loaded textures may lie in the game's memory
+/// (`WINMAC_DIRECT_TEXTURES`): the switch alone, before there is a device.
+pub fn direct_textures_asked() -> bool {
+    crate::switch::on("WINMAC_DIRECT_TEXTURES")
+}
+
+/// The address the title places the texture at: its memory, as it gave it.
+/// Where the texture qualifies its bytes there are in the GPU's order from
+/// now on ([`is_loaded`]).
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
-    let texture = l.texture;
-    premise(OTHER_KIND, || format!("a loaded handle asked for texture {texture:#x}: stage two of the port is not built"));
-    0
+    #[cfg(windows)]
+    crate::metal::direct::hand_out(&mipcard::resource_desc(&l.desc), l.memory, l.size);
+    l.memory as u64
 }
 
-/// Whether `handle` is a loaded texture's: never (stage two).
-pub fn is_loaded(handle: u64) -> bool {
+/// Whether a loaded texture of `desc` ([`Loaded::desc`]) with `size` bytes can lie in the game's memory in the
+/// GPU's order: no is the title's own way for it, start to end ([`placed_plainly`]).
+pub fn can_take_loaded(desc: &[u32; 14], size: u64) -> bool {
+    #[cfg(windows)]
+    return crate::metal::direct::can_take(&mipcard::resource_desc(desc), size);
+    #[cfg(not(windows))]
+    {
+        let _ = (desc, size);
+        false
+    }
+}
+
+/// The title placed a loaded texture of `size` bytes at `memory` its own way.
+pub fn placed_plainly(memory: usize, size: u64) {
+    #[cfg(windows)]
+    crate::metal::direct::placed_plainly(memory, size as usize);
+    #[cfg(not(windows))]
+    let _ = (memory, size);
+}
+
+/// The texture at `handle` ([`is_loaded`]) has its bytes in the console's order again, for a reader that can
+/// only be served that way: the GPU gets a copy of its own.
+pub fn turn_back(handle: u64) {
+    #[cfg(windows)]
+    crate::metal::direct::overwritten(handle as usize, 1);
+    #[cfg(not(windows))]
     let _ = handle;
-    false
 }
 
-/// The texture's memory field names the loaded handle or no longer does:
-/// nothing to do (stage two).
+/// The front end does not have the title's readers in place: no loaded texture is turned in this run. Call
+/// before the title runs.
+pub fn refuse_direct_textures() {
+    #[cfg(windows)]
+    crate::metal::direct::turn_off();
+}
+
+/// Whether the texture at `handle`, an address, has its bytes in the GPU's
+/// order ([`hand_out_loaded`]), so that its readers are to come here.
+pub fn is_loaded(handle: u64) -> bool {
+    #[cfg(windows)]
+    return crate::metal::direct::stands(handle as usize);
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// The texture's memory field names the handle or no longer does: nothing
+/// to do, the bytes' life is the allocator's (`crate::pager`).
 pub fn field_names(handle: u64, names: bool) {
     let _ = (handle, names);
 }
 
-/// A plain image of level `level` of a loaded handle's texture: none (stage
-/// two).
+/// A plain image of level `level` of the texture at `handle`
+/// ([`is_loaded`]).
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
-    let _ = (handle, level);
-    None
+    #[cfg(windows)]
+    {
+        let (width, height, row_bytes, rows, bytes) = crate::metal::direct::level(handle as usize, level)?;
+        Some(CpuImage { bytes: bytes.into(), width, height, depth: 1, row_bytes, rows })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, level);
+        None
+    }
 }
 
-/// The first bytes of a loaded texture as placed, for the title's row
-/// reader: none (stage two).
+/// The first `len` bytes of the texture at `handle` ([`is_loaded`]) as the
+/// title placed them, or all it has: for the title's row reader.
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
-    let _ = (handle, len);
-    None
+    memory_start(handle, len).map(Into::into)
 }
 
-/// The start of a loaded texture's memory as it was placed: none (stage
-/// two).
+/// [`placed_row_prefix`], owned.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    let _ = (handle, len);
-    None
+    #[cfg(windows)]
+    return crate::metal::direct::prefix(handle as usize, len);
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, len);
+        None
+    }
 }
 
 /// What a resource object asked for at a handle is (`crate::resource`,
@@ -1784,8 +2161,8 @@ pub(crate) enum AtHandle {
 /// texture's views need none.
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14]) -> AtHandle {
     add(OBJECTS_ASKED, 1);
-    with_mips(|m| {
-        if let Err(kind) = record(m, handle).map(|_| ()) {
+    with_mips_read(|m| {
+        if let Err(kind) = m.map_or(Err(UNKNOWN), |m| record_ref(m, handle).map(|_| ())) {
             premise(kind, || format!("a resource object asked for at {handle:#x} ({words:x?})"));
         }
     });
@@ -1796,7 +2173,8 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14]) -> AtHandle {
 /// asked its allocator for (what the mip ranges would take of the stream
 /// pool), and their count.
 pub fn outstanding() -> (u64, usize) {
-    with_mips(|m| {
+    with_mips_read(|m| {
+        let Some(m) = m else { return (0, 0) };
         let live = m.slots.iter().filter_map(|s| s.record.as_ref());
         live.fold((0, 0), |(bytes, n), r| (bytes + r.range.size, n + 1))
     })
@@ -1927,7 +2305,8 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const BANDED_BYTES: usize = 44;
-const COUNTS: usize = 45;
+const REUSED: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1950,15 +2329,17 @@ pub(crate) fn remade(n: u64) {
 pub(crate) fn line(frames: u64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let mb = |i: usize| c[i] as f64 / (1 << 20) as f64;
-    let (live, buffers, kept, kept_bytes, stored) = with_mips(|m| {
-        (
-            m.slots.iter().filter(|s| s.record.is_some()).count(),
-            m.buffers.len(),
-            m.store.kept.len(),
-            m.store.kept_bytes,
-            m.store.by_name.len(),
-        )
+    let (live, buffers, kept, stored) = with_mips_read(|m| {
+        m.map_or((0, 0, 0, 0), |m| {
+            (
+                m.slots.iter().filter(|s| s.record.is_some()).count(),
+                m.buffers.len(),
+                m.store.kept.len(),
+                m.store.by_name.len(),
+            )
+        })
     });
+    let kept_bytes = KEPT_BYTES.load(Relaxed);
     let (outstanding, _) = outstanding();
     #[cfg(any(windows, test))]
     if bands::enabled() {
@@ -1967,7 +2348,7 @@ pub(crate) fn line(frames: u64) {
     tracing::info!(
         "mip handles, {frames} frames: handed out {} whole, {} in place; level sets grown {}, shrunk {}; released {}; \
          reads {} ({:.1} MiB), detiled {:.1} MiB (no staging memory {}, not detiled {}); card copies {} ({:.1} MiB); \
-         views {} (through device 0x230 {}); textures exchanged {}, slots written again {}; objects asked for at a handle \
+         views {} (through device 0x230 {}); textures exchanged {}, reused {}, slots written again {}; objects asked for at a handle \
          {}; now {live} handles standing for {:.0} MiB of the title's ranges, {buffers} buffers waiting for bytes",
         c[HANDED_WHOLE],
         c[HANDED_IN_PLACE],
@@ -1984,6 +2365,7 @@ pub(crate) fn line(frames: u64) {
         c[VIEWS],
         c[VIEWS_DEVICE],
         c[EXCHANGED],
+        c[REUSED],
         c[SLOTS_REMADE],
         c[OBJECTS_ASKED],
         outstanding as f64 / (1 << 20) as f64,
@@ -2040,10 +2422,10 @@ mod tests {
 
     #[test]
     fn a_successful_trim_resets_the_deferral_count() {
-        let store = Mutex::new(None);
+        let store = RwLock::new(None);
         let misses = AtomicU64::new(0);
         std::thread::scope(|scope| {
-            let guard = store.lock().unwrap();
+            let guard = store.write().unwrap();
             let worker = scope.spawn(|| {
                 for expected in 1..=3 {
                     trim_on_submission(&store, &misses);
@@ -2060,7 +2442,7 @@ mod tests {
             worker.join().unwrap();
         });
         assert_eq!(misses.load(Relaxed), 0);
-        assert!(store.lock().unwrap().is_some());
+        assert!(store.read().unwrap().is_some());
     }
 
     /// A handle is bit 62, a generation and an index; a view's record
@@ -2123,6 +2505,22 @@ mod tests {
         assert!(d.upload.is_none());
     }
 
+    #[test]
+    fn deferred_copies_precede_concurrent_exchanges() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = mipcard::handle_shape(&desc(), 0).unwrap();
+        let from = Hosted::for_handle(&shape).unwrap();
+        let into = Hosted::for_handle(&shape).unwrap();
+        queue([Op::Copy { from, into: into.clone(), pieces: vec![(1, 0)] }]);
+        let deferred = take();
+        let handle = hand_out(&range(Kind::InPlace, 0, shape.layout().size));
+        with_mips(|m| exchange(handle, record(m, handle).unwrap(), 0, shape, into, Vec::new()));
+        release(handle);
+        put_back(deferred);
+        let ops = take();
+        assert!(matches!(ops.as_slice(), [Op::Copy { into, .. }, Op::Shows { hosted, .. }] if Arc::ptr_eq(into, hosted)));
+    }
+
     /// A change is complete only when it was issued and every byte of its
     /// reads has landed; a request's destination inside a buffer holds the
     /// buffer, one past it or at a handle is refused; a released handle
@@ -2154,6 +2552,37 @@ mod tests {
         release(handle);
         with_mips(|m| assert_eq!(record(m, handle).err(), Some(STALE)));
         assert!(!reads_pending(handle));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shrink_publishes_the_new_first_level() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let size = mipcard::placed_layout(&desc()).unwrap().size;
+        let handle = hand_out(&range(Kind::InPlace, 0, size));
+        let at = read_into(handle, 0, size) as usize;
+        issued(handle);
+        landed(destination(at, size as usize), true);
+        let shown = |ops: &[Op], level| ops.iter().find_map(|op| match op {
+            Op::Shows { handle: h, hosted, first } if *h == handle && *first == level => Some(hosted.clone()),
+            _ => None,
+        }).unwrap();
+        let old = shown(&take(), 0);
+        set_levels(handle, 2);
+        issued(handle);
+        let ops = take();
+        let reuse = std::env::var("WINMAC_MIPS_REUSE").as_deref() == Ok("1");
+        assert_eq!(Arc::ptr_eq(&old, &shown(&ops, 2)), reuse);
+        assert_eq!(ops.iter().any(|op| matches!(op, Op::Copy { .. })), !reuse);
+        release(handle);
+    }
+
+    #[test]
+    fn reuse_only_bounded_read_only_shrinks() {
+        assert!(reuse_shrink(1, 2, Some(300_000), Some(75_000)));
+        assert!(!reuse_shrink(2, 3, Some(300_000), Some(18_750)));
+        assert!(!reuse_shrink(2, 1, Some(300_000), Some(75_000)));
+        assert!(!reuse_shrink(1, 2, None, Some(75_000)));
     }
 
     /// An in-place handle's changes complete in the order they were
@@ -2190,5 +2619,103 @@ mod tests {
         assert_eq!((r.slices, r.size, r.mips[0].offset), (1, b - a, 0));
         // 64 rows of 64 blocks of 8 bytes.
         assert_eq!(rows_of(&layout, 0), (512, 512 * 64, 1));
+    }
+}
+
+fn active_pressure_floor(limit: u64) -> u64 {
+    let floor = kept_min();
+    if floor == 0 {
+        return limit;
+    }
+    #[cfg(windows)]
+    {
+        let over = crate::metal::governor::over();
+        if over == 0 {
+            return limit;
+        }
+        let target = crate::metal::governor::figures().map_or(0, |f| f.target());
+        let margin = crate::metal::governor::soft_margin();
+        let base = kept_limit(target, kept_cap());
+        apply_pressure_floor(limit, base, over, margin, floor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = floor;
+        limit
+    }
+}
+
+/// Preserves at least `floor.min(base)` bytes of kept mips during soft
+/// governor overshoot (`over <= margin`, i.e. `used <= budget`), and tapers
+/// linearly to zero once `used` exceeds the hard budget (`over > margin`).
+/// Returns `limit` unchanged when `floor == 0`, `base == 0`, or `over == 0`.
+fn apply_pressure_floor(limit: u64, base: u64, over: u64, margin: u64, floor: u64) -> u64 {
+    if floor == 0 || base == 0 || over == 0 {
+        return limit;
+    }
+    let eff_floor = floor.min(base);
+    if over <= margin {
+        return limit.max(eff_floor);
+    }
+    let hard_over = over.saturating_sub(margin);
+    limit.max(eff_floor.saturating_sub(hard_over))
+}
+
+/// `WINMAC_KEPT_MIPS_MIN_MB=<n>`: minimum kept-mip cache floor under soft
+/// governor pressure, in MiB (`0`/unset = off). Measured on Apple family 9
+/// (M3 Pro 18 GB) only.
+fn kept_min() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_kept_min(std::env::var("WINMAC_KEPT_MIPS_MIN_MB").ok().as_deref());
+        if floor > 0 {
+            tracing::info!(
+                mb = floor >> 20,
+                "kept mip levels: soft-pressure floor active (WINMAC_KEPT_MIPS_MIN_MB)"
+            );
+        }
+        floor
+    })
+}
+
+fn parse_kept_min(value: Option<&str>) -> u64 {
+    let Some(mb) = value.and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return 0;
+    };
+    mb.min(1 << 20) << 20
+}
+
+#[cfg(test)]
+mod kept_min_tests {
+    use super::{apply_pressure_floor, parse_kept_min};
+
+    #[test]
+    fn pressure_floor_holds_in_soft_margin_and_tapers_past_hard_budget() {
+        const MIB: u64 = 1 << 20;
+        let base = 320 * MIB;
+        let margin = 704 * MIB;
+        let floor = 192 * MIB;
+
+        // floor == 0 preserves exact legacy behavior.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, 0), 0);
+        assert_eq!(apply_pressure_floor(120 * MIB, base, 200 * MIB, margin, 0), 120 * MIB);
+
+        // Soft overshoot (over <= margin): keeps floor.min(base) even when over >= base.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, floor), floor);
+        assert_eq!(apply_pressure_floor(240 * MIB, base, 80 * MIB, margin, floor), 240 * MIB);
+
+        // floor > base clamps to base.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, 512 * MIB), base);
+
+        // Hard overshoot (over > margin): tapers linearly to zero.
+        assert_eq!(apply_pressure_floor(0, base, margin + 64 * MIB, margin, floor), 128 * MIB);
+        assert_eq!(apply_pressure_floor(0, base, margin + floor, margin, floor), 0);
+        assert_eq!(apply_pressure_floor(0, base, margin + 500 * MIB, margin, floor), 0);
+
+        // Parser handles unset/zero/whitespace cleanly.
+        assert_eq!(parse_kept_min(None), 0);
+        assert_eq!(parse_kept_min(Some("")), 0);
+        assert_eq!(parse_kept_min(Some("0")), 0);
+        assert_eq!(parse_kept_min(Some(" 192 ")), floor);
     }
 }

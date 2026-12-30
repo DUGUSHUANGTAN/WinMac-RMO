@@ -208,35 +208,6 @@ mod mach {
             address: rep.target_address,
         }
     }
-
-    /// Replaces `[target, target + size)` with fresh zero-filled private
-    /// anonymous pages via XNU `SYS_mmap` (`MAP_PRIVATE | MAP_FIXED | MAP_ANON`),
-    /// detaching any `mach_vm_remap` alias in place without calling wineserver.
-    pub unsafe fn unmap_to_anon(target: u64, size: u64) -> bool {
-        const SYS_MMAP: u64 = 0x0200_0000 | 197;
-        const PROT_RW: u64 = 0x3;
-        const MAP_PRIVATE_FIXED_ANON: u64 = 0x1012;
-        let ret: u64;
-        let err: u8;
-        // SAFETY: x86-64 XNU BSD syscall ABI under Rosetta 2; carry flag marks error.
-        unsafe {
-            asm!(
-                "syscall",
-                "setc {err}",
-                inlateout("rax") SYS_MMAP => ret,
-                in("rdi") target,
-                in("rsi") size,
-                in("rdx") PROT_RW,
-                in("r10") MAP_PRIVATE_FIXED_ANON,
-                in("r8") u64::MAX,
-                in("r9") 0u64,
-                err = out(reg_byte) err,
-                lateout("rcx") _,
-                lateout("r11") _,
-            );
-        }
-        err == 0 && ret == target
-    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -261,10 +232,6 @@ mod mach {
             kr: -1,
             address: 0,
         }
-    }
-
-    pub unsafe fn unmap_to_anon(_target: u64, _size: u64) -> bool {
-        false
     }
 }
 
@@ -852,6 +819,7 @@ pub struct MetalPhysicalHeap {
     gpu: u64,
     address: usize,
     len: usize,
+    placing: bool,
 }
 
 /// mac: live `MetalPhysicalHeap`s, (count, bytes), for the frame summary: a
@@ -878,16 +846,7 @@ impl MetalPhysicalHeap {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
-        METAL_PHYSICAL_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        METAL_PHYSICAL_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
-        METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((buf.cpu, len));
-        Some(Self {
-            handle: buf.handle,
-            gpu: buf.gpu,
-            address: buf.cpu,
-            len,
-        })
+        Some(Self::over(crate::metal::metal()?.new_buffer(len)?, len, false))
     }
 
     /// mac (`WINMAC_METAL_ALIAS_LAZY`): as [`MetalPhysicalHeap::new`], but
@@ -901,15 +860,41 @@ impl MetalPhysicalHeap {
         }
         let buf = crate::metal::metal()?.new_buffer_deferred(len)?;
         crate::metal::memory::section_lazy(buf.handle, len);
+        Some(Self::over(buf, len, false))
+    }
+
+    /// mac (`WINMAC_DIRECT_TEXTURES`): as [`MetalPhysicalHeap::new`], the
+    /// buffer lying over the whole of a placement heap of its own, in which
+    /// textures can be placed over its bytes (`crate::metal::direct`).
+    pub(crate) fn new_placing(len: usize) -> Option<Self> {
+        if len == 0 || !len.is_multiple_of(PAGE) {
+            return None;
+        }
+        Some(Self::over(crate::metal::metal()?.direct_heap(len)?, len, true))
+    }
+
+    /// The section of `buf`, counted while it lives.
+    fn over(buf: crate::metal::SharedBuffer, len: usize, placing: bool) -> Self {
         METAL_PHYSICAL_LIVE[0].fetch_add(1, Ordering::Relaxed);
         METAL_PHYSICAL_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
         METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((buf.cpu, len));
-        Some(Self {
-            handle: buf.handle,
-            gpu: buf.gpu,
-            address: buf.cpu,
-            len,
-        })
+        Self { handle: buf.handle, gpu: buf.gpu, address: buf.cpu, len, placing }
+    }
+
+    /// One over a test's own memory at `address`: no Metal object.
+    #[cfg(test)]
+    pub(crate) fn for_test(address: usize, len: usize) -> Self {
+        Self::over(crate::metal::SharedBuffer { handle: 0, gpu: 0, cpu: address }, len, true)
+    }
+
+    /// Whether textures can be placed over its bytes ([`MetalPhysicalHeap::new_placing`]).
+    pub(crate) fn placing(&self) -> bool {
+        self.placing
+    }
+
+    /// Its bytes.
+    pub(crate) fn size(&self) -> usize {
+        self.len
     }
 
     /// The CPU view, valid for the lifetime of this heap.
@@ -938,15 +923,18 @@ impl MetalPhysicalHeap {
         }
         // SAFETY: the caller owns the view; the source range is in the live
         // shared Metal buffer and checked above.
-        let remap = unsafe {
-            mach::remap_shared(
+        let Some(m) = crate::metal::metal() else {
+            return false;
+        };
+        let (ok, _kr, _out) = unsafe {
+            m.vm_remap(
                 at as u64,
                 (self.address + offset) as u64,
                 len as u64,
                 mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
             )
         };
-        remap.msg == 0 && remap.kr == 0 && remap.address == at as u64
+        ok
     }
 }
 
@@ -960,7 +948,7 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
         return false;
     }
     // SAFETY: caller owns `[at, at + len)`, 64 KiB aligned.
-    unsafe { mach::unmap_to_anon(at as u64, len as u64) }
+    crate::metal::metal().is_some_and(|m| unsafe { m.vm_detach(at as u64, len as u64) })
 }
 
 impl Drop for MetalPhysicalHeap {
@@ -978,7 +966,7 @@ impl Drop for MetalPhysicalHeap {
 pub fn metal_physical_heaps() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = crate::metal::on() && crate::watch::rosetta() && crate::metal::metal().is_some();
+        let on = crate::metal::on() && crate::watch::wine_darwin() && crate::metal::metal().is_some();
         if on {
             tracing::info!("Metal physical-section heaps enabled (mach_vm_remap onto shared MTLBuffers)");
         }

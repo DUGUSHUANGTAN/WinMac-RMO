@@ -318,6 +318,38 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
     }
 }
 
+/// Reads before the count, as a pixel of the title's shadow tiles makes them: the lanes the early-out would have sent home
+/// walk them too in the walked form, and go round them by themselves with [`super::clean::LANES`].
+#[test]
+fn lanes_an_opened_skip_let_in_go_round_the_reads() {
+    use super::bitcode::opt::check;
+    use super::clean::{ALL, LANES};
+    if super::shader::clean_in_tests() & LANES != 0 {
+        // Every program has the pass: nothing to compare with.
+        return;
+    }
+    let mut w = start();
+    // v17 = [v16], v18 = [v17], v19 = [v18], v20 = [v19]
+    let load = |to: u32, from: u32| [0xE030_1000, 0x800A_0000 | to << 8 | from];
+    let body = [&load(17, 16)[..], &load(18, 17), &load(19, 18), &load(20, 19), &[0x7D82_0000 | (128 + 40) | 20 << 9, COUNT, V1_IS_S12]].concat();
+    w.extend([INSIDE, execz(body.len() as u32 + 2)]);
+    w.extend(body);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    let branches = |passes: u32| {
+        let _passes = super::shader::CleanScope::new(passes);
+        check::arm(true);
+        let made = halves(&w, false, walking()).expect("walked");
+        assert!(made.exchanges > 0);
+        let report = check::take(&made.dxil).expect("the passes ran");
+        check::arm(false);
+        assert_eq!((report.differs.as_deref(), report.ssa_after.as_deref()), (None, None), "passes {passes}");
+        report.after.2
+    };
+    assert_eq!(branches(ALL | LANES), branches(ALL) + 1);
+    assert_eq!(branches(31 | LANES), branches(31) + 1);
+}
+
 /// [`under_a_group_branch`] with a tail that makes the lowering start over
 /// once: an SCC joined from a compare and from a signed add's carry (which
 /// has no DXIL form here), read by `s_cselect_b32` into a value nothing
@@ -877,6 +909,89 @@ fn without_the_walk_the_count_is_a_halfs_or_the_barrier_never_opens() {
     assert!(stuck);
     let (ends, stuck) = results(&both, true, How::NotWalked);
     assert!(!stuck && ends == [console(&both, true)]);
+}
+
+/// With `Options::halves_group_skip`, an opened `s_cbranch_execz` early-out or
+/// `if` skip over a cross-half hand-over is preserved as a threadgroup-uniform
+/// lockstep branch (`lockstep` shared-memory ballot reduction) instead of
+/// flattening the body unconditionally.
+#[test]
+fn group_skip_preserves_opened_execz_branches_in_lockstep() {
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container = crate::Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // An `if` whose body holds a buffer store (non-trivial) is worth a lockstep
+    // group-skip branch, whereas `in_an_if()` (only 3 pure-VALU instructions)
+    // stays flattened to avoid paying 2 TG barriers for 3 instructions.
+    let mut in_if_with_store = start();
+    in_if_with_store.extend([SAVE, INSIDE, execz(5), ABOVE_40, COUNT, V1_IS_S12]);
+    in_if_with_store.extend(store(1, 0));
+    in_if_with_store.extend([RESTORE, S_ENDPGM]);
+
+    let base_opts = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_fast_first: true,
+        ..Default::default()
+    };
+    for (label, words, expect_kept) in [
+        ("early_out", behind_an_early_out(), true),
+        ("in_if_with_store", in_if_with_store, true),
+        ("tiny_in_if", in_an_if(), false),
+    ] {
+        let n = native(&words, 128, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &n).expect("io");
+        let flat = super::emit_with(&container, &n, &p, &st, &io, &res, base_opts)
+            .unwrap_or_else(|e| panic!("{label} flat failed: {e}"));
+        let before = super::group_skip_stats();
+        let gs = super::emit_with(
+            &container,
+            &n,
+            &p,
+            &st,
+            &io,
+            &res,
+            super::Options {
+                halves_group_skip: true,
+                ..base_opts
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label} group_skip failed: {e}"));
+        let after = super::group_skip_stats();
+        if expect_kept {
+            assert_ne!(
+                gs.dxil, flat.dxil,
+                "{label}: group_skip should emit lockstep branch instead of identical flattened DXIL"
+            );
+            assert_ne!(
+                before, after,
+                "{label}: group_skip should record kept lockstep branch ({before} -> {after})"
+            );
+        } else {
+            assert_eq!(
+                gs.dxil, flat.dxil,
+                "{label}: tiny pure-VALU body should stay flattened instead of paying 2 barriers"
+            );
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut gs.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} group_skip DXIL validation failed: {e}"));
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -24,10 +24,10 @@ mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_estimate_set;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
@@ -55,6 +55,40 @@ pub mod bvh;
 mod capture;
 #[cfg(any(windows, test))]
 mod caption;
+// mac: `WINMAC_CHARACTER_GRAPH`, off by default. Plain std, so its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod character_graph;
+
+/// The game window's base caption: the version, and the Git revision that `tools/macos/winmac.sh` passes in
+/// `WINMAC_REVISION`. Read at run time, not built in: a built-in revision made every commit rebuild and relink
+/// the whole game (a single-threaded fat-LTO link of several minutes).
+pub fn window_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| title_with(std::env::var("WINMAC_REVISION").ok().as_deref()))
+}
+
+fn title_with(revision: Option<&str>) -> String {
+    let name = concat!("WinMac v", env!("CARGO_PKG_VERSION"));
+    match revision.map(str::trim) {
+        Some(r) if !r.is_empty() && r.len() <= 64 && r.chars().all(|c| c.is_ascii_graphic() || c == ' ') => {
+            format!("{name} | {r}")
+        }
+        _ => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod window_title_tests {
+    #[test]
+    fn revision_is_appended_only_when_sensible() {
+        let name = concat!("WinMac v", env!("CARGO_PKG_VERSION"));
+        assert_eq!(super::title_with(Some("d37a664 (main)")), format!("{name} | d37a664 (main)"));
+        assert_eq!(super::title_with(None), name);
+        assert_eq!(super::title_with(Some("  ")), name);
+        assert_eq!(super::title_with(Some("bad\nline")), name);
+        assert_eq!(super::title_with(Some(&"x".repeat(65))), name);
+    }
+}
 #[cfg(any(windows, test))]
 mod census_fast;
 #[cfg(any(windows, test))]
@@ -84,6 +118,7 @@ mod mask_count;
 // mac: `WINMAC_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+pub mod frame_budget;
 // mac (`WINMAC_METAL_RT`): the title's descriptions of its ray-tracing structures, read at its calls.
 #[cfg(windows)]
 mod rt;
@@ -107,11 +142,21 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+// Texture memory unused for a while (`WINMAC_IDLE_TEXTURE_MEMORY`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod idle_memory;
+pub mod pause;
+// mac: `WINMAC_HAIR_ROWS=1`, off by default.
+#[cfg(windows)]
+mod hair_rows;
+// mac: the lamps with new shadows follow the GPU's time (`WINMAC_LAMP_SHADOWS`); plain std, so its tests run everywhere.
+pub mod lamps;
 mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
+pub mod dualsense;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -127,22 +172,32 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use metal::use_cache as use_metal_cache;
-// Native builds still exercise mip handles and their layouts, without the Wine bridge.
-#[cfg(not(windows))]
+#[cfg(any(windows, test))]
+mod metal_pass_samples;
+#[cfg(any(windows, test))]
+mod video_aspect;
+// Native non-macOS builds still exercise mip handles and their layouts, without the bridge.
+#[cfg(not(any(windows, target_os = "macos")))]
 mod metal {
     // Plain std: the format table's tests run everywhere.
     #[allow(dead_code)]
     pub(crate) mod format;
     pub(crate) mod mipcard;
 }
+// Opt-in sampler LOD bias (`WINMAC_MIP_BIAS`) and secondary console LOD bias;
+// plain std core so its unit tests run everywhere.
+#[cfg(any(windows, test))]
+mod mip_bias;
 // Streamed mip levels on the card only, under handles (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.
 pub mod live;
+pub mod advisor;
+pub mod stall;
 pub mod overlay;
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_STACKS`): has `dump` called while
@@ -168,8 +223,11 @@ mod physical_runs;
 #[cfg(any(windows, test))]
 mod ranges;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod wind_steps;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.
@@ -194,19 +252,38 @@ pub mod streamed;
 pub mod pager;
 #[cfg(windows)]
 mod sampler;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
+#[cfg(any(windows, target_os = "macos"))]
+mod legacy_mul;
+#[cfg(any(windows, target_os = "macos"))]
+mod light_limits;
+#[cfg(any(windows, target_os = "macos"))]
+mod lane_branches;
 
 /// Translation settings shared by a launch and its offline shader pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn shader_warmup_key() -> &'static [u8; 32] {
     shader_cache::translation_build(shader_cache::runtime_options())
 }
 
 /// mac: replacement shaders in place of a named program's
 /// translation (`WINMAC_SHADER_REPLACE`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod shader_replace;
+/// Screen effects left out at the switches' request (the screen-effect rows).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod postfx;
+// `WINMAC_FULL_REFLECTIONS`; plain std, so its test runs everywhere.
+pub mod full_reflections;
+// `WINMAC_FULL_SUN_SHADOWS`; plain std, so its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod sun_shadows;
+// `WINMAC_PRO_LOOK`; plain std, so its tests run everywhere.
+pub mod pro_look;
+pub mod photo;
+// mac: native HDR10 output (`WINMAC_HDR=1`); its policy is plain std, so its tests run everywhere.
+pub mod hdr;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
@@ -243,13 +320,16 @@ mod mac_switches;
 // mac (prep115): the read and write marks' switches (`WINMAC_READ_MARKS`,
 // `WINMAC_WRITE_MARKS`) and the read marks the host sets; plain std, so
 // its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod marks;
 mod memory_kinds;
 mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
+// Which of the title's threads macOS runs first (`WINMAC_THREAD_ORDER`); its rules are plain std, so their tests run
+// everywhere.
+pub mod thread_order;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;
@@ -471,7 +551,8 @@ pub use native_metal::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    stores_need_patching, title_memory_aliased, wine_darwin,
     title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };
 
@@ -479,7 +560,7 @@ pub use watch::{
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,
 /// barrier and heap write. Not in `shader_cache`, whose bytes key the
 /// translation caches.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(shader_cache::under_wine)
@@ -507,7 +588,7 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use winmac_pipeline::make_dir;
 
 /// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
@@ -516,6 +597,11 @@ pub use winmac_pipeline::make_dir;
 #[cfg(windows)]
 pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
+}
+
+/// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    metal::bridge::memory_writable(at, len)
 }
 
 #[cfg(test)]

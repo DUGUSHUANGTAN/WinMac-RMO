@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
@@ -63,22 +63,22 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     full_hash: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Released after translation unless an experimental mesh/pixel pair may need it.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     container: Mutex<Vec<u8>>,
     /// Its full BLAKE3 once the container is on disk instead
     /// (`WINMAC_SPILL_SHADERS`, [`spill`]).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     spilled: OnceLock<[u8; 32]>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     translated: OnceLock<Option<Translated>>,
     /// How it is translated, if not as this run's settings say: the BVH
     /// builder's own forms under `WINMAC_BVH_BUILDER=1` ([`builder`]).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     options: Option<winmac_shader::emit::Options>,
 }
 
@@ -144,11 +144,38 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// (`WINMAC_SPILL_SHADERS=1`): the title passes tens of thousands of
 /// distinct containers and draws with a few hundred, and holding them all
 /// was ~700 MB of an 8 GB Mac's memory.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SPILL_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// The containers earlier runs left in [`SPILL_DIR`], by their BLAKE3, with their files' sizes: read from its folders
+/// once at the start ([`list_spilled`]), so a container already there costs no look at the disk. Unset until the
+/// list is whole; a container that comes before then has its file opened, as every one of them had.
+#[cfg(any(windows, target_os = "macos"))]
+static SPILLED_BEFORE: OnceLock<HashMap<[u8; 32], u64>> = OnceLock::new();
+
+/// The whole containers in `dir`, by the names [`spill_path`] gives them. A folder that can't be read gives none.
+#[cfg(any(windows, target_os = "macos"))]
+fn list_spilled(dir: &std::path::Path) -> HashMap<[u8; 32], u64> {
+    let mut found = HashMap::new();
+    for shard in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for file in std::fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            // A file still under its temporary name ends in `.tmp`.
+            let Some(hash) = name.to_str().and_then(|n| n.strip_suffix(".bin")).and_then(|n| blake3::Hash::from_hex(n).ok())
+            else {
+                continue;
+            };
+            // On Windows the size comes with the name.
+            if let Ok(m) = file.metadata() {
+                found.insert(*hash.as_bytes(), m.len());
+            }
+        }
+    }
+    found
+}
+
 /// The file a container with BLAKE3 `full` is kept in.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
     let hex = blake3::Hash::from(*full).to_hex();
     dir.join(&hex[..2]).join(format!("{hex}.bin"))
@@ -160,15 +187,22 @@ fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
 #[cfg(windows)]
 fn spill(shader: &Shader, full: &[u8; 32]) {
     if let Some(dir) = SPILL_DIR.get() {
-        spill_to(dir, shader, full);
+        spill_to(dir, SPILLED_BEFORE.get(), shader, full);
     }
 }
 
-/// [`spill`] into `dir`.
+/// [`spill`] into `dir`, which held `before` when the run started (`None`: not known yet). A file of another size
+/// than the container is written again.
 #[cfg(windows)]
-fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+fn spill_to(dir: &std::path::Path, before: Option<&HashMap<[u8; 32], u64>>, shader: &Shader, full: &[u8; 32]) {
     let path = spill_path(dir, full);
-    let there = std::fs::File::open(&path).is_ok();
+    let there = match before.and_then(|b| b.get(full)) {
+        Some(&size) => size == shader.size as u64,
+        // A run cut short may have left a short file; seeking to its end costs less than asking for its metadata.
+        None => std::fs::File::open(&path)
+            .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
+            .is_ok_and(|len| len == shader.size as u64),
+    };
     if !there {
         let Some(shard) = path.parent() else { return };
         let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,16 +230,16 @@ impl Shader {
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             full_hash: *digest.as_bytes(),
             size: bytes.len(),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             container: Mutex::new(bytes.to_vec()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             spilled: OnceLock::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             translated: OnceLock::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             options: None,
         }
     }
@@ -229,7 +263,7 @@ impl Shader {
 }
 
 /// A translated shader and the console resources its code reads.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Translated {
     pub(crate) host: winmac_shader::emit::HostShader,
     pub(crate) used: Vec<winmac_shader::UsedResource>,
@@ -237,9 +271,46 @@ pub(crate) struct Translated {
     /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
     /// typed view's texture, which the mirror does not give.
     pub(crate) format: bool,
+    /// The translated program's bytes when they may wait on disk ([`lean`]); `host.dxil` is empty then. `None`: they
+    /// are in `host.dxil`.
+    pub(crate) program: Option<lean::Program>,
 }
 
-#[cfg(windows)]
+/// A translated program's bytes, wherever they were.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) enum Dxil<'a> {
+    Held(&'a Vec<u8>),
+    Read(Arc<Vec<u8>>),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl std::ops::Deref for Dxil<'_> {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        match self {
+            Dxil::Held(bytes) => bytes,
+            Dxil::Read(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Translated {
+    /// The program's bytes. The Metal path takes them from here, never from `host.dxil`.
+    pub(crate) fn dxil(&self) -> Dxil<'_> {
+        self.program.as_ref().map_or(Dxil::Held(&self.host.dxil), |p| Dxil::Read(p.bytes()))
+    }
+
+    /// With `WINMAC_LEAN_SHADERS`: the bytes move to where they can be let go of. `entry` is the cache entry they came from.
+    fn lean(mut self, entry: Option<std::path::PathBuf>) -> Self {
+        if lean::on() && entry.is_some() {
+            self.program = Some(lean::Program::new(std::mem::take(&mut self.host.dxil), entry));
+        }
+        self
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl Shader {
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
@@ -247,6 +318,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+                let entry;
                 let (done, cached) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     if container.is_empty()
@@ -257,7 +329,9 @@ impl Shader {
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
                     let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
+                    let _ = winmac_pipeline::take_last_entry();
                     let done = translate(self.stage, &container, options);
+                    entry = winmac_pipeline::take_last_entry();
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -288,23 +362,30 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
-                        // D3DMetal makes such a pipeline and marks it a no-op:
-                        // its draws are dropped without an error.
+                        // D3DMetal makes such a pipeline and marks it a no-op: its draws are dropped without an
+                        // error, unless the pipeline's link with the pixel shader makes the outputs small enough.
                         use winmac_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
-                        if let Some(o) = mesh_outputs(&t.host.dxil)
-                            .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
-                            .filter(|_| crate::shader_cache::under_wine())
-                        {
-                            tracing::warn!(
-                                hash = %self.hash,
-                                bytes = o.bytes(),
-                                limit = METAL_MESH_OUTPUT_BYTES,
-                                vertices = o.vertices,
-                                primitives = o.primitives,
-                                vertex_components = o.vertex_components,
-                                primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
-                            );
+                        if let Some(o) = mesh_outputs(&t.host.dxil).filter(|_| crate::shader_cache::under_wine()) {
+                            match mesh_limit::alone(o.bytes(), link_mesh_outputs().then(link_mesh_over)) {
+                                mesh_limit::Alone::Fits => {}
+                                mesh_limit::Alone::Linked => tracing::info!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    "mesh shader outputs alone exceed Metal's limit; its pipelines link it with their \
+                                     pixel shader to fit"
+                                ),
+                                mesh_limit::Alone::Dropped => tracing::warn!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                ),
+                            }
                         }
                     }
                     Err(e) => {
@@ -322,9 +403,16 @@ impl Shader {
                         crate::shader_replace::untranslated(&self.hash, self.stage);
                     }
                 }
-                done.ok()
+                done.ok().map(|t| t.lean(entry))
             })
             .as_ref()
+    }
+
+    /// Lets go of the translated program's bytes until someone wants them again ([`lean`]; nothing without the switch).
+    pub(crate) fn release_program(&self) {
+        if let Some(Some(Translated { program: Some(program), .. })) = self.translated.get() {
+            program.release();
+        }
     }
 }
 
@@ -332,7 +420,7 @@ impl Shader {
 /// constant table through a buffer descriptor is named once, when it is
 /// translated (not when its translation comes from the cache): without the
 /// switch such a load is a missing value (a display LUT of one value).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_code_table_loads(
     hash: &impl std::fmt::Display,
     done: &(Result<Translated, String>, bool),
@@ -357,7 +445,7 @@ fn note_code_table_loads(
 /// group barriers that order it (`WINMAC_HALVES_ORDER=1` places them);
 /// `unordered`: loads in divergent code no barrier can order. Addresses are
 /// not looked at, so it is an upper bound on the programs that race.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
     if let Some([barriers, unordered]) = winmac_shader::emit::halves_order_sites() {
         tracing::info!(
@@ -392,9 +480,19 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
 }
 
+#[cfg(target_os = "macos")]
+fn thread_cpu() -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn thread_cpu_since(_then: (u64, u64)) -> (u64, u64) {
+    (0, 0)
+}
+
 /// Only the BVH probe variants and the primary gather. In particular the
 /// voxel and fallback probe programs do not traverse the same structure.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn clean_ray_program(mode: &str, name: &str) -> bool {
     (matches!(mode, "probes" | "both")
         && (name.starts_with("CS_ScreenProbes_TraceRays_BVH_")
@@ -404,7 +502,7 @@ fn clean_ray_program(mode: &str, name: &str) -> bool {
 
 /// CS_Gather_Classified_2 and _18. Reuse the container hash already
 /// computed at registration, without scanning every program for its name.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn lighting_gather(stage: &str, hash: &str) -> bool {
     stage == "compute" && matches!(hash, "8bbcbda6008eaa37" | "776d835da5ffa646")
 }
@@ -412,7 +510,7 @@ fn lighting_gather(stage: &str, hash: &str) -> bool {
 /// The most expensive CS_RaytracingResolve variants across four M5 profiles.
 /// Restrict by container hash: a material name can cover many binaries, and
 /// enabling cleanup for every permutation would invalidate ~1,000 entries.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn reflection_resolve(stage: &str, hash: &str) -> bool {
     const MATERIALS: [&str; 16] = [
         "ccb2ef0f61223a15", "44dfb4c9f4f58355", "46539424133f9b74", "230256e20bfd61ab",
@@ -423,7 +521,7 @@ fn reflection_resolve(stage: &str, hash: &str) -> bool {
     stage == "compute" && MATERIALS.contains(&hash)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn lighting_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Options> {
     static GATHER: OnceLock<bool> = OnceLock::new();
     static REFLECTION: OnceLock<bool> = OnceLock::new();
@@ -481,21 +579,29 @@ fn ray_clean_options(stage: &str, container: &[u8]) -> Option<winmac_shader::emi
     Some(options)
 }
 
+#[cfg(target_os = "macos")]
+fn ray_clean_options(_stage: &str, _container: &[u8]) -> Option<winmac_shader::emit::Options> {
+    None
+}
+
 /// The translation, and whether it came from the cache.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn translate(
     stage: &str,
     container: &[u8],
     options: Option<winmac_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options.or_else(|| ray_clean_options(stage, container)) {
-        Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader(container),
-    };
+    let _wait = crate::stall::scope(crate::stall::Wait::Translate);
+    let mut options = options.or_else(|| ray_clean_options(stage, container)).unwrap_or_else(crate::shader_cache::runtime_options);
+    // Here and not in `shader_cache.rs`: that file's text is part of every translation's key.
+    if options.halves_local && crate::mac_switches::halves_local_for(container) {
+        options = crate::mac_switches::halves_apart(options);
+    }
+    let (host, cached) = crate::shader_cache::host_shader_with(container, options);
     (host.and_then(|host| with_resources(container, host)), cached)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn with_resources(
     container: &[u8],
     host: winmac_shader::emit::HostShader,
@@ -515,6 +621,14 @@ fn with_resources(
         None => None,
     };
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    // mac (`WINMAC_METAL_RT=only`): a compute program with a node test walks the console's ray-tracing
+    // structures, which that mode never builds (`crate::shader_replace::walks`).
+    if let Some(p) = &program
+        && matches!(p.stage, HwStage::Cs)
+        && tests_nodes(&p.code)
+    {
+        crate::shader_replace::note_walks(&blake3::hash(container).to_hex()[..16]);
+    }
     // mac (`WINMAC_SHADER_REPLACE`): a named program's replacement has its host-computed
     // user-data words after the console layout's own.
     if crate::shader_replace::on()
@@ -526,14 +640,14 @@ fn with_resources(
         );
     }
     let used = program.map(|p| p.used).unwrap_or_default();
-    Ok(Translated { host, used, format })
+    Ok(Translated { host, used, format, program: None })
 }
 
 /// mac (`WINMAC_SHADER_REPLACE`): the shader `s` with its
 /// replacement's code and interface in place of its translation's, when the switch names its
 /// program and the replacements' folder has a usable file for it. One per program: the
 /// replacement is checked and logged once.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
     static REPLACED: Mutex<Option<HashMap<([u8; 32], bool), Option<Arc<Shader>>>>> = Mutex::new(None);
     if !crate::shader_replace::names(&s.hash) {
@@ -548,7 +662,7 @@ pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
         .entry(key)
         .or_insert_with(|| {
             let (host, _) = crate::shader_replace::apply(&s.hash, s.stage, &translated.host)?;
-            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format }))
+            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format, program: None }))
         })
         .clone()
 }
@@ -563,7 +677,14 @@ pub(crate) fn reads_formats(code: &[u8]) -> bool {
     })
 }
 
-#[cfg(windows)]
+/// Whether console code has a test of a ray against a node of a ray-tracing structure
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`); code that does not decode counts as having none.
+pub(crate) fn tests_nodes(code: &[u8]) -> bool {
+    winmac_shader::gfx10::decode(code)
+        .is_ok_and(|all| all.iter().filter_map(|i| i.name()).any(|n| n.starts_with("image_bvh") && n.ends_with("_intersect_ray")))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn link_mesh_outputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // On by default under Wine (D3DMetal): an over-limit mesh pipeline there
@@ -593,7 +714,7 @@ fn link_mesh_outputs() -> bool {
 /// element that the pixel shader discards by (7, not exact, and costly
 /// where it applies: such a pixel shader loses its early depth test);
 /// see `winmac_shader::emit::translate_linked`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn merge_mesh_rows() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -614,7 +735,7 @@ pub(crate) fn merge_mesh_rows() -> u8 {
 /// translated again with its pixel shader: Metal's limit, or with
 /// `WINMAC_MERGE_MESH_ROWS` a lower mark (`WINMAC_LINK_MESH_OVER`, bytes;
 /// 24576 if unset), because D3DMetal counts rows of several elements larger.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn link_mesh_over() -> u32 {
     static OVER: OnceLock<u32> = OnceLock::new();
     *OVER.get_or_init(|| {
@@ -639,16 +760,16 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct LinkedPair {
     mesh: Arc<Shader>,
     pixel: Option<Arc<Shader>>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type LinkedKey = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Shader {
     fn with_translation(&self, translated: Translated) -> Arc<Shader> {
         let cell = OnceLock::new();
@@ -669,7 +790,7 @@ impl Shader {
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
 /// so arbitrary mesh outputs unread by the pixel shader are pruned under
 /// Metal's 32 KiB mesh output limit (`winmac_shader::emit::METAL_MESH_OUTPUT_BYTES`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn translate_linked(
     ms: &Shader,
     ps: Option<&Shader>,
@@ -686,7 +807,10 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    // Per program, as in `host_shader_with`.
+    let options = crate::legacy_mul::options_for(crate::shader_cache::runtime_options(), || {
+        [Some(ms.full_hash), ps.map(|p| p.full_hash)]
+    });
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -711,12 +835,14 @@ pub(crate) fn translate_linked(
                 host: ms_host,
                 used: ms_used,
                 format: ms_format,
+                program: None,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
                     format: p.translated()?.format,
+                    program: None,
                 })),
                 _ => None,
             };
@@ -783,12 +909,19 @@ struct Pipeline {
     /// bits, 0 for nothing (always while the stand-in is off).
     #[cfg(windows)]
     ambient: u8,
+    /// Which of the programs that work out the sun's shadow for every other pixel it is ([`crate::sun_shadows`]); 0: none.
+    #[cfg(windows)]
+    half_sun: u8,
     /// Which ray passes `WINMAC_RAY_SKIP` leaves out it is, by bits
     /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
     /// `WINMAC_AB` flips it: then what either side leaves out; and for the
     /// programs the ambient stand-in works after).
     #[cfg(windows)]
     ray_pass: u8,
+    /// mac: whether its program is the wind's step `WINMAC_WIND_STEPS`
+    /// counts (always false while it is off).
+    #[cfg(windows)]
+    wind_step: bool,
     /// mac: whether its program is the one `WINMAC_ALPHA_LIGHT` works
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
@@ -916,12 +1049,24 @@ pub(crate) fn submission_lost() {
     builder::submission_lost();
 }
 
+/// True when this frame can trace against the title's acceleration structures.
+#[cfg(windows)]
+pub(crate) fn builder_runs() -> bool {
+    builder::runs()
+}
+
 /// Whether a dispatch with the title pipeline is held back: it is the
 /// acceleration-structure builder's, which does not run this frame
 /// ([`builder::runs`]).
 #[cfg(windows)]
 pub(crate) fn held_back(this: This) -> bool {
     !this.is_null() && pipeline(this).builder && !builder::runs()
+}
+
+/// mac: whether `this` is the wind's step (`crate::wind_steps`).
+#[cfg(windows)]
+pub(crate) fn is_wind_step(this: This) -> bool {
+    !this.is_null() && pipeline(this).wind_step
 }
 
 /// Whether a dispatch with the title pipeline is left out: it is one of
@@ -1020,7 +1165,7 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics and by `shader
 /// translated` lines.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -1046,7 +1191,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 /// diagnostics switch), to leave the title's costly passes out of a normal
 /// run. Unset, the list is empty and [`skipped_shader`] returns at its first
 /// line: once per pipeline the title creates, nothing per draw.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -1061,7 +1206,7 @@ fn skip_hashes() -> &'static [String] {
 
 /// The line logged once when `WINMAC_SKIP_PIPELINES` is set to `value` and
 /// `hashes` of its entries are shader hashes; none when it is unset or empty.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn skip_line(value: &str, hashes: usize) -> Option<String> {
     (!value.trim().is_empty()).then(|| {
         format!(
@@ -1073,7 +1218,7 @@ fn skip_line(value: &str, hashes: usize) -> Option<String> {
 
 /// Reads `WINMAC_SKIP_PIPELINES` now (the host device is ready), so that its
 /// line is logged at start and not with the title's first pipeline.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn note_skips() {
     let _ = skip_hashes();
 }
@@ -1217,6 +1362,14 @@ fn hand_out(
     };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let wind_step = crate::wind_steps::keep().is_some()
+        && shaders.iter().any(|s| s.hash.starts_with(crate::wind_steps::PROGRAM));
+    #[cfg(windows)]
+    let (half_sun, sun) = match &shaders[..] {
+        [s] if s.stage == "compute" => (crate::sun_shadows::half(&s.hash), Some(s.hash.clone())),
+        _ => (0, None),
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1229,13 +1382,39 @@ fn hand_out(
         #[cfg(windows)]
         ambient,
         #[cfg(windows)]
+        half_sun,
+        #[cfg(windows)]
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        wind_step,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    #[cfg(windows)]
+    if let (Some(hash), true) = (sun, result >= 0 && !out.is_null()) {
+        // SAFETY: just handed out there.
+        let made = unsafe { *out };
+        crate::sun_shadows::note(&hash, made as usize, || {
+            object::add_ref(made);
+        });
+    }
+    result
+}
+
+/// `this`, or the title's pipeline that works out the sun's shadow for every pixel in its place, once that one can run
+/// ([`crate::sun_shadows`]).
+#[cfg(windows)]
+pub(crate) fn whole_sun(this: This) -> This {
+    if this.is_null() {
+        return this;
+    }
+    match crate::sun_shadows::instead(pipeline(this).half_sun) {
+        Some(p) if metal_pipeline(p as This).is_some() => p as This,
+        _ => this,
+    }
 }
 
 /// Device method.
@@ -1362,9 +1541,9 @@ pub(crate) extern "system" fn create_stream(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type Graphics = host::GraphicsState;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 type Graphics = ();
 
 /// A stream's shaders (each made by `shader` from its stage and bytecode)
@@ -1397,7 +1576,7 @@ fn read_stream(
             let code = unsafe { stream.as_ptr().add(at + 8).cast::<Bytecode>().read_unaligned() };
             shaders.extend(shader(stage, &code));
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
             graphics.read(kind, stream.as_ptr().add(at))
@@ -1406,8 +1585,11 @@ fn read_stream(
     }
     // mac (`WINMAC_NO_DEPTH_WRITE`, off by default): listed pixel shaders'
     // pipelines get no depth write.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     no_depth_write::apply(&shaders, &mut graphics);
+    // The depth bias of draws into 16-bit depth with stencil (`WINMAC_DEPTH16_BIAS`, off by default).
+    #[cfg(any(windows, target_os = "macos"))]
+    depth16_bias::apply(&mut graphics);
     (shaders, graphics)
 }
 
@@ -1430,16 +1612,35 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 mod builder;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod lean;
+#[cfg(any(windows, target_os = "macos"))]
+mod depth16_bias;
+#[cfg(target_os = "macos")]
+pub(crate) mod d3d12_types;
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod host;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod layout;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
-#[cfg(windows)]
-mod library;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod library;
 #[cfg(windows)]
 mod make;
+
+/// What identifies a title pipeline across runs: its shader containers
+/// and graphics state.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pipeline_key(shaders: &[Arc<Shader>], graphics: Option<&host::GraphicsState>) -> String {
+    let mut key = blake3::Hasher::new();
+    for s in shaders {
+        key.update(s.stage.as_bytes());
+        key.update(s.hash.as_bytes());
+    }
+    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.finalize().to_hex()[..32].to_owned()
+}
 
 /// Uses skipped since the last call because their pipeline was still being made when the frame's wait budget
 /// ran out (`WINMAC_LIVE_BUDGET`; for the Metal frame summary).
@@ -1447,38 +1648,71 @@ mod make;
 pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod no_depth_write;
+#[cfg(windows)]
+mod once;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 
+#[cfg(any(windows, target_os = "macos"))]
+static PREBUILD_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables offline archive-only prebuild mode for this process (must be called
+/// before the Metal bridge initializes).
+#[cfg(any(windows, target_os = "macos"))]
+pub fn enable_prebuild_mode() {
+    PREBUILD_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether offline archive-only prebuild mode is active (via
+/// [`enable_prebuild_mode`] or `WINMAC_PREBUILD=1`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn prebuild_mode() -> bool {
+    PREBUILD_MODE.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("WINMAC_PREBUILD").as_deref() == Ok("1")
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     if std::env::var_os("WINMAC_SPILL_SHADERS").is_some_and(|v| v != "0") {
         let spill = dir.with_file_name("shader-containers");
         if crate::make_dir(&spill).is_ok() {
             tracing::info!(dir = %spill.display(), "shader containers kept on disk until translated");
-            let _ = SPILL_DIR.set(spill);
+            if SPILL_DIR.set(spill).is_ok() {
+                // Beside the start, which doesn't wait for it.
+                let _ = std::thread::Builder::new().name("winmac-spill-list".into()).spawn(|| {
+                    let started = std::time::Instant::now();
+                    let Some(found) = SPILL_DIR.get().map(|dir| list_spilled(dir)) else { return };
+                    tracing::info!(containers = found.len(), ms = started.elapsed().as_millis() as u64, "shader containers on disk listed");
+                    let _ = SPILLED_BEFORE.set(found);
+                });
+            }
         }
     }
     library::use_pipeline_cache(dir);
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn save_pipeline_cache() {
+    if crate::metal::on()
+        && let Some(m) = crate::metal::made()
+    {
+        let _ = m.flush_archive();
+    }
     library::save(true);
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
 /// library (`use_pipeline_cache`), by the code a run makes it with, so the
 /// run finds it there under the same name.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub struct Prebuild {
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Box<host::GraphicsState>>,
@@ -1486,10 +1720,10 @@ pub struct Prebuild {
 
 // SAFETY: as `make::Pending`: the graphics state's input elements point
 // into its own names, and it is only read.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Prebuild {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Prebuild {
     /// The pipeline a creation stream describes, as the title passes it to
     /// the device.
@@ -1517,9 +1751,16 @@ impl Prebuild {
         }
     }
 
+    /// Stage-2 Metal IR pre-warming for a standalone vertex, mesh, or pixel
+    /// shader container (populates `<cache>/metal/.../ir/*.ir` ahead of play).
+    pub fn warm_shader_ir(stage: &'static str, container: &[u8]) -> Result<(), String> {
+        let shader = Arc::new(Shader::new(stage, container));
+        metal::MetalPipeline::warm_shader_ir(&shader)
+    }
+
     /// What a run lists the pipeline by (its early list).
     pub fn key(&self) -> String {
-        make::key(&self.shaders, self.graphics.as_deref())
+        pipeline_key(&self.shaders, self.graphics.as_deref())
     }
 
     /// Its shaders and state as a diagnostics build logs them.
@@ -1532,46 +1773,54 @@ impl Prebuild {
     /// gets none.
     pub fn make(&self) -> Result<(), String> {
         if crate::metal::on() {
-            let mut state = metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+            let mut state = metal::MetalPipeline::new_for_prebuild(&self.shaders, self.graphics.as_deref())
                 .ok_or_else(|| "Metal pipeline creation failed".to_owned())?;
-            // No command list can reference an offline state. Release its handles
-            // immediately and let Drop reclaim the remaining Rust allocations.
-            let device = crate::metal::metal().expect("pipeline has a device");
-            for handle in [&mut state.handle, &mut state.depth] {
-                if *handle != 0 {
-                    device.release(std::mem::take(handle));
+            if let Some(device) = crate::metal::metal() {
+                for handle in [&mut state.handle, &mut state.depth] {
+                    if *handle != 0 {
+                        device.release(std::mem::take(handle));
+                    }
                 }
             }
+            library::note_prebuilt(self.key());
+            library::save(false);
             return Ok(());
         }
-        let key = self.key();
-        library::keep_early_list();
-        // Without the run's log lines per shader and pipeline: tens of
-        // thousands of them would bury the pre-build's own report.
-        let quiet = tracing::Dispatch::none();
-        let made = tracing::dispatcher::with_default(&quiet, || {
-            host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
-        });
-        #[cfg(feature = "diagnostics")]
-        make::log_built(&key);
-        if made.is_some() {
-            // shortcut: a pipeline the library refused to store is listed
-            // too; a run then makes it at first use.
-            library::note_prebuilt(key);
+        #[cfg(not(windows))]
+        {
+            Err("offline prebuild on macOS requires WINMAC_GPU=metal".to_owned())
         }
-        library::save(false);
-        match made {
-            Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
+        #[cfg(windows)]
+        {
+            let key = self.key();
+            library::keep_early_list();
+            // Without the run's log lines per shader and pipeline: tens of
+            // thousands of them would bury the pre-build's own report.
+            let quiet = tracing::Dispatch::none();
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
+            });
+            #[cfg(feature = "diagnostics")]
+            make::log_built(&key);
+            if made.is_some() {
+                // shortcut: a pipeline the library refused to store is listed
+                // too; a run then makes it at first use.
+                library::note_prebuilt(key);
+            }
+            library::save(false);
+            match made {
+                Some(_) => Ok(()),
+                None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "the host refuses it".into(),
+                }),
+            }
         }
     }
 }
 
 /// Host pipelines made, and loaded from the library, since the start.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn pipeline_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
@@ -1579,15 +1828,39 @@ pub fn pipeline_counts() -> (u64, u64) {
 
 /// Whether a pre-build has put the title pipeline `key` in the library
 /// (a second pre-build skips it without translating or loading anything).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn prebuilt(key: &str) -> bool {
     library::prebuilt(key)
 }
 
 /// Whether an earlier run drew or dispatched with the title pipeline `key`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn wanted_early(key: &str) -> bool {
     library::wanted_early(key)
+}
+
+/// Human-readable summary of Metal compiler & binary archive activity.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn metal_archive_summary() -> Option<String> {
+    crate::metal::made().map(|m| m.archive_summary())
+}
+
+/// Number of existing Metal binary archive shards loaded from the cache directory.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn metal_archive_shards_loaded() -> u64 {
+    crate::metal::made().map_or(0, |m| m.archive_stats(false).shards_loaded)
+}
+
+/// Cross-platform `WINMAC_MSC_LIB` metadata lookup for prebuild/warmup tags.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn msc_lib_metadata() -> Option<std::fs::Metadata> {
+    library::msc_lib_metadata()
+}
+
+/// Canonicalizes a Wine `Z:\...` or POSIX `/...` path for cache stamp hashing.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn canonical_path_for_hash(raw: &str) -> String {
+    library::canonical_path_for_hash(raw)
 }
 
 #[cfg(test)]
@@ -1677,6 +1950,24 @@ mod tests {
         assert_eq!(*seen.borrow(), [("vertex", 0x1000, 7)]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn spilling_replaces_a_container_of_the_wrong_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"synthetic container";
+        let full = *blake3::hash(bytes).as_bytes();
+        let path = spill_path(dir.path(), &full);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for size in [0, bytes.len() - 1, bytes.len() + 1] {
+            std::fs::write(&path, vec![0; size]).unwrap();
+            let shader = Shader::new("pixel", bytes);
+            spill_to(dir.path(), None, &shader, &full);
+            assert_eq!(shader.spilled.get(), Some(&full));
+            assert!(shader.container.lock().unwrap().is_empty());
+            assert_eq!(crate::read_file(&path).unwrap(), bytes, "old length {size}");
+        }
+    }
+
     /// A spilled container leaves memory, is on disk whole, and one already
     /// there is kept rather than written again.
     #[cfg(windows)]
@@ -1686,13 +1977,74 @@ mod tests {
         let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 31) as u8).collect();
         let full = *blake3::hash(&bytes).as_bytes();
         let s = Shader::new("pixel", &bytes);
-        spill_to(dir.path(), &s, &full);
+        spill_to(dir.path(), None, &s, &full);
         assert!(s.container.lock().unwrap().is_empty(), "left memory");
         assert_eq!(s.spilled.get(), Some(&full));
         assert_eq!(crate::read_file(&spill_path(dir.path(), &full)).unwrap(), bytes);
         let again = Shader::new("pixel", &bytes);
-        spill_to(dir.path(), &again, &full);
+        spill_to(dir.path(), None, &again, &full);
         assert!(again.container.lock().unwrap().is_empty() && again.spilled.get() == Some(&full));
+    }
+
+    /// The list of an earlier run's containers names the whole ones only; one on it leaves memory without a look at
+    /// its file, one whose file has another size is written again, and one not on it is written as before.
+    #[cfg(windows)]
+    #[test]
+    fn containers_of_an_earlier_run_are_known_from_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let containers: Vec<Vec<u8>> = (0..40u32).map(|n| (0..700 + n).map(|i| (i * 7 + n) as u8).collect()).collect();
+        let full: Vec<[u8; 32]> = containers.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
+        for (b, f) in containers.iter().zip(&full).take(30) {
+            spill_to(dir.path(), None, &Shader::new("pixel", b), f);
+        }
+        // Left over from a run that was cut off, and a file of someone else's.
+        std::fs::write(spill_path(dir.path(), &full[30]).with_extension("77.tmp"), b"half").unwrap_or_default();
+        std::fs::write(dir.path().join("notes.bin"), b"other").unwrap();
+        // One damaged since: its size is not its container's.
+        std::fs::write(spill_path(dir.path(), &full[3]), b"short").unwrap();
+        let before = list_spilled(dir.path());
+        assert_eq!(before.len(), 30);
+        assert!((0..30).all(|n| before[&full[n]] == if n == 3 { 5 } else { containers[n].len() as u64 }));
+        // Gone after the list was read: only the list says it is there, so nothing looked at the file.
+        std::fs::remove_file(spill_path(dir.path(), &full[4])).unwrap();
+        for (n, (b, f)) in containers.iter().zip(&full).enumerate() {
+            let s = Shader::new("pixel", b);
+            spill_to(dir.path(), Some(&before), &s, f);
+            assert!(s.container.lock().unwrap().is_empty() && s.spilled.get() == Some(f), "{n}");
+            assert_eq!(crate::read_file(&spill_path(dir.path(), f)).ok().as_ref(), (n != 4).then_some(b), "{n}");
+        }
+        assert!(list_spilled(&dir.path().join("missing")).is_empty());
+    }
+
+    /// What the list saves at a start whose containers are all on disk: `cargo test ... -- --ignored --nocapture
+    /// spill_list_time`. Under Wine an open goes through its server, which every other thread shares.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a measurement"]
+    fn spill_list_time() {
+        const N: u32 = 20_000;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = |n: u32| n.to_le_bytes().repeat(256);
+        let full: Vec<[u8; 32]> = (0..N).map(|n| *blake3::hash(&bytes(n)).as_bytes()).collect();
+        for (n, f) in full.iter().enumerate() {
+            spill_to(dir.path(), None, &Shader::new("pixel", &bytes(n as u32)), f);
+        }
+        for round in 0..3 {
+            let time = |before: Option<&HashMap<[u8; 32], u64>>| {
+                let shaders: Vec<Shader> = (0..N).map(|n| Shader::new("pixel", &bytes(n))).collect();
+                let started = std::time::Instant::now();
+                for (s, f) in shaders.iter().zip(&full) {
+                    spill_to(dir.path(), before, s, f);
+                }
+                started.elapsed()
+            };
+            let opened = time(None);
+            let started = std::time::Instant::now();
+            let before = list_spilled(dir.path());
+            let listed = started.elapsed();
+            assert_eq!(before.len(), N as usize);
+            println!("round {round}, {N} containers: {opened:?} opening each, {listed:?} for the list and {:?} with it", time(Some(&before)));
+        }
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
@@ -1939,7 +2291,10 @@ mod format_tests {
 }
 
 /// Finish a native offline pass without creating a device on other backends.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn finish_metal_prebuild() -> Option<[u64; 4]> {
     crate::metal::made().map(|device| device.flush_archive())
 }
+
+#[cfg(any(windows, target_os = "macos", test))]
+mod mesh_limit;

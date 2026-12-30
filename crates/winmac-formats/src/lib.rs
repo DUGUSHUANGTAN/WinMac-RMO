@@ -9,8 +9,9 @@
 //! audio decoder). Opus and the zlib streams used by hardware decompression
 //! are decoded in `winmac-hle`, with `opus-pure` and `miniz_oxide`.
 
-/// Flash (ActionScript) byte code and movies, from LARP (GPL-3.0-or-later): the button prompts.
+/// Flash (ActionScript) byte code and movies, from earlier GPL-3.0-or-later projects (see NOTICE): the button prompts.
 pub mod abc;
+pub mod apple;
 pub mod bcpack;
 pub mod extents;
 pub mod gfx;

@@ -1,7 +1,7 @@
 //! The layer's settings: the settings file beside the saves and the menu
 //! over the game that changes it (F10, [`input`]). Every option is the
 //! layer's own ([`options`]): the native Metal backend's picture options
-//! and the mouse. None is a setting of the title's, which keeps its own.
+//! and input controls. None is a setting of the title's, which keeps its own.
 //! A change takes effect at once and is written to the file at once.
 
 mod file;
@@ -12,17 +12,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use options::{SETTINGS, Setting, Target};
+use options::{MotionBlur, SETTINGS, ScreenEffect, Setting, Target};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, raw_keys};
 
 /// An option's value: one of its choices, or `None`, its default (what its
 /// environment variable says).
 type Pick = Option<usize>;
 
+fn launch_pick(target: Target, saved: Pick, explicit: impl Fn(&str) -> bool) -> Pick {
+    match target {
+        Target::FrameGeneration if explicit("WINMAC_METALFX_FG_EXPLICIT") => None,
+        Target::FrameGenerationClean if explicit("WINMAC_METALFX_FG_CLEAN_EXPLICIT") => None,
+        _ => saved,
+    }
+}
+
+#[test]
+fn explicit_frame_options_override_only_their_own_saved_choice() {
+    use Target::{FrameCounter, FrameGeneration, FrameGenerationClean};
+    let fg = |key: &str| key == "WINMAC_METALFX_FG_EXPLICIT";
+    let clean = |key: &str| key == "WINMAC_METALFX_FG_CLEAN_EXPLICIT";
+    for saved in [None, Some(0), Some(1)] {
+        assert_eq!(launch_pick(FrameGeneration, saved, fg), None);
+        assert_eq!(launch_pick(FrameGeneration, saved, clean), saved);
+        assert_eq!(launch_pick(FrameGenerationClean, saved, clean), None);
+        assert_eq!(launch_pick(FrameGenerationClean, saved, fg), saved);
+        assert_eq!(launch_pick(FrameCounter, saved, |_| true), saved);
+        assert_eq!(launch_pick(FrameGeneration, saved, |_| false), saved);
+    }
+}
+
 struct Opt {
     def: &'static Setting,
-    /// The file's value, which is also this run's.
+    /// The choice for this run. None uses the launcher's value.
     wanted: Pick,
 }
 
@@ -33,9 +56,15 @@ impl Opt {
     }
 
     fn text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
-            None => match launcher_value(self.def) {
+        match (pick, self.def.target) {
+            (_, Target::TestSpeaker) => "Play chime".to_owned(),
+            (Some(i), _) => self.def.choices[i].text.to_owned(),
+            (None, Target::DualSense(control)) => {
+                let value = f64::from(control.launch_value());
+                let choice = self.def.choices.iter().find(|c| c.value == value).expect("launch choice");
+                format!("default ({})", choice.text)
+            }
+            _ => match launcher_value(self.def) {
                 Some(value) => format!("default ({value})"),
                 None => "default (launcher's)".to_owned(),
             },
@@ -49,11 +78,22 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     use options::Control as C;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
+        Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::FrameRate => env("WINMAC_FRAME_RATE")?,
+        Target::DetailDistance => crate::population::draw_scale().unwrap_or(1.0).to_string(),
+        Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
+        Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
+        Target::ScreenEffect(e) => env(screen_effect_env(e))?,
+        Target::MotionBlur(m) => env(motion_blur_env(m))?,
+        Target::Hdr(tune) => match env(tune.environment())? {
+            on if tune == winmac_gpu::hdr::Tune::Hud && on == "1" => "200".to_owned(),
+            text => text,
+        },
         Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
         Target::Control(control) => {
             let name = match control {
@@ -101,6 +141,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if let Some(i) = s.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)) {
         return Some(Some(i));
     }
+    // Older profiles saved the single dispatch option as "on".
+    if s.key == "dualsense_scanner" && value.eq_ignore_ascii_case("on") {
+        return s.choices.iter().position(|c| c.value == 1.).map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices.iter().position(|c| (c.value - n).abs() < 1e-4).map(Some)
 }
@@ -138,18 +182,96 @@ fn ours(target: Target, value: Option<f64>) {
     use winmac_gpu::live::{self, Live};
     let number = value.map(|v| v as u32);
     match target {
+        Target::TestSpeaker => {}
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::Hdr(tune) => {
+            winmac_gpu::hdr::ask(tune, value);
+            if tune == winmac_gpu::hdr::Tune::Output {
+                // The title picks HDR or SDR when it applies its settings.
+                TITLE_DIRTY.store(true, Ordering::Release);
+            }
+        }
+        Target::FrameRate => {
+            let fps = number.or_else(frame_rate_env).filter(|f| (10..=240).contains(f));
+            FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
+            TITLE_DIRTY.store(true, Ordering::Release);
+            winmac_gpu::frame::set_cap(fps);
+        }
+        Target::DetailDistance => crate::population::ask_detail(value.map(|v| v as f32)),
+        Target::FirstPerson => {
+            let on = match number {
+                Some(v) => v != 0,
+                None => std::env::var("WINMAC_FIRST_PERSON")
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")),
+            };
+            crate::firstperson::set(on);
+        }
+        Target::FirstPersonFov => {
+            let parsed = value.or_else(|| {
+                std::env::var("WINMAC_FIRST_PERSON_FOV")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+            });
+            let bits = parsed
+                .filter(|&v| (70.0..=120.0).contains(&v))
+                .map(|v| (v as f32).to_bits())
+                .unwrap_or(0);
+            FIRST_PERSON_FOV.store(bits, Ordering::Relaxed);
+        }
+        Target::ScreenEffect(effect) => {
+            let off = number == Some(0);
+            let bit = 1u8 << screen_effect_bit(effect);
+            if off {
+                SCREEN_EFFECTS_OFF.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                SCREEN_EFFECTS_OFF.fetch_and(!bit, Ordering::AcqRel);
+            }
+            publish_postfx_strips();
+        }
+        Target::MotionBlur(mb) => {
+            match mb {
+                MotionBlur::Enabled => {
+                    let encoded = match number {
+                        Some(0) => 1, // off
+                        Some(_) => 2, // on
+                        None => 0,    // default
+                    };
+                    MOTION_BLUR_ENABLED.store(encoded, Ordering::Release);
+                }
+                MotionBlur::Limit => {
+                    let bits = value.map(|v| (v as f32).to_bits()).unwrap_or(0);
+                    MOTION_BLUR_LIMIT.store(bits, Ordering::Release);
+                }
+                MotionBlur::Scale => {
+                    let bits = value.map(|v| (v as f32).to_bits()).unwrap_or(0);
+                    MOTION_BLUR_SCALE.store(bits, Ordering::Release);
+                }
+            }
+            TITLE_DIRTY.store(true, Ordering::Release);
+        }
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
+        Target::StickSensitivity(stick) => {
+            crate::modules::gameinput::sticks::set_sensitivity(stick, value.unwrap_or(1.0));
+        }
+        Target::StickCurve(stick) => {
+            crate::modules::gameinput::sticks::set_quadratic(stick, number.is_some_and(|v| v != 0));
+        }
+        Target::DualSense(control) => {
+            if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
+                winmac_gpu::dualsense::ask(control, number);
+            }
+        }
     }
 }
 
 /// How an option stands, where it can say: a line for the menu, empty
 /// with nothing to say.
 fn ours_status(target: Target) -> String {
+    use winmac_gpu::dualsense::{Control as Pad, Observer};
     use winmac_gpu::live::{self, Live};
     match target {
         Target::Upscaler => upscaler_status(),
@@ -170,7 +292,86 @@ fn ours_status(target: Target) -> String {
             Some((_, _)) => "MetalFX spatial, where the window is larger than the picture.".to_owned(),
             None => String::new(),
         },
+        Target::FrameRate => match (FRAME_RATE.load(Ordering::Acquire), TITLE_FRAME_RATE.load(Ordering::Acquire)) {
+            (0, 0) => "The title's own limit.".to_owned(),
+            (0, own) => format!("The title's own limit ({own})."),
+            (fps, 0) => format!("{fps} frames a second (given to the title at its next settings check)."),
+            (fps, own) => format!("{fps} frames a second (the title's own: {own})."),
+        },
+        Target::DetailDistance => "A part of the title's own distance; changes at once.".to_owned(),
+        Target::FirstPerson => if crate::firstperson::on() {
+            "On (press F7 to toggle).".to_owned()
+        } else {
+            "Off (press F7 to toggle).".to_owned()
+        },
+        Target::FirstPersonFov => match first_person_fov() {
+            Some(deg) => format!("{deg:.0} degrees horizontal (16:9)."),
+            None => "Title's own lens.".to_owned(),
+        },
+        Target::ScreenEffect(effect) => if screen_effect_kept(effect) {
+            "Kept (takes effect on next launch).".to_owned()
+        } else {
+            "Stripped / disabled (takes effect on next launch).".to_owned()
+        },
+        Target::MotionBlur(_) => "Applied to the title's frame settings.".to_owned(),
+        Target::Hdr(winmac_gpu::hdr::Tune::Output) => {
+            use winmac_gpu::hdr::Standing;
+            match (winmac_gpu::hdr::standing(), winmac_gpu::hdr::wanted()) {
+                (Standing::Hdr, true) => "HDR is on.",
+                (Standing::Hdr, false) => "HDR is off.",
+                (Standing::NoScreen, true) => "No screen with room for HDR was found at the start.",
+                (_, true) => "From the next start, on a screen with HDR.",
+                (_, false) => "HDR is off.",
+            }
+            .to_owned()
+        }
+        Target::Hdr(_) => "Needs the Metal 4 presenter, the launcher's default from macOS 26.".to_owned(),
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
+        Target::StickSensitivity(_) | Target::StickCurve(_) => {
+            "Applies to physical gamepad sticks during gameplay (bypassed in menus).".to_owned()
+        }
+        Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {
+            if std::env::var("WINMAC_DUALSENSE_NOTCH").as_deref() == Ok("1") {
+                "Adaptive triggers for driving could not start. Check the game build and session log."
+            } else {
+                "In the launcher, open Controls > DualSense, turn on Adaptive triggers for driving and relaunch."
+            }.to_owned()
+        }
+        Target::DualSense(Pad::Adaptive | Pad::Light) if !Observer::Effects.ready() => {
+            "Game effects are off for this launch. Fixed light colors still work.".to_owned()
+        }
+        Target::DualSense(Pad::Audio | Pad::Gain) if !Observer::Audio.ready() => {
+            "USB haptics are off for this launch.".to_owned()
+        }
+        Target::DualSense(Pad::Audio | Pad::Gain) => {
+            use winmac_gpu::dualsense::{UsbStatus, usb_status};
+            match usb_status() {
+                UsbStatus::Off => "USB haptics are off.",
+                UsbStatus::Trace => "Trace only. USB playback is off.",
+                UsbStatus::Muted => "USB strength is off. Using standard vibration.",
+                UsbStatus::Multiple => "Connect just one DualSense. Using standard vibration.",
+                UsbStatus::Unavailable => "No usable pad output. Using standard vibration.",
+                UsbStatus::SilentOutput => "Standard vibration available. See DualSense > Advanced, then relaunch.",
+                UsbStatus::Open => "Pad output open. Waiting for haptic audio.",
+                UsbStatus::Sending => "Sending haptic audio to the grips.",
+            }.to_owned()
+        }
+        Target::TestSpeaker | Target::DualSense(Pad::Speaker | Pad::Scanner | Pad::SpeakerLevel) => {
+            use winmac_gpu::dualsense::{UsbStatus, usb_status};
+            match winmac_gpu::dualsense::speaker_status() {
+                1 => "Controller speaker is off or muted. Normal game audio stays on.",
+                2 if usb_status() == UsbStatus::SilentOutput => "Game audio stays on your Mac. See DualSense > Advanced, then relaunch.",
+                2 if usb_status() == UsbStatus::Trace => "Trace only. Select USB playback under USB haptics.",
+                2 => "Use one DualSense, USB playback and USB strength above zero.",
+                3 => "Waiting for a clear headphone jack and speaker route.",
+                4 => "Controller speaker ready. Normal game audio stays on.",
+                _ => "Requires the experimental speaker bridge.",
+            }.to_owned()
+        }
+        Target::DualSense(Pad::Touchpad) if !Observer::Map.ready() => {
+            "Map navigation is off for this launch. Click and swipes still work.".to_owned()
+        }
+        Target::DualSense(_) => String::new(),
         Target::FrameCounter => String::new(),
     }
 }
@@ -192,11 +393,53 @@ pub(crate) fn step(key: &str, by: isize) -> bool {
     true
 }
 
-/// Writes the file's text, through a new file put in its place.
-fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file contains NUL bytes (expected UTF-8)",
+        )),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flush a private sibling file, then check that the source has not changed
+/// while writing. Never truncate a different writer's pending `.ini.new` file.
+pub(crate) fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
+    let mut file = std::fs::File::create_new(&new)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if read_settings(path)?.as_deref() != previous {
+            return Err(std::io::Error::other("the file changed while saving"));
+        }
+        std::fs::rename(&new, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(new);
+    }
+    result
+}
+
+/// A launcher edit or concurrent write can make the in-memory file stale.
+/// Apply only the changed F10 choice to the latest readable text on disk.
+fn save_choice(path: &Path, file: &mut file::File, def: &Setting, value: &str) -> std::io::Result<()> {
+    let previous = read_settings(path)?;
+    let mut pending = match &previous {
+        Some(text) => file::File::parse(text),
+        None => file::File::parse(&file.text()),
+    };
+    pending.set(def.key, value, def.page);
+    save(path, previous.as_deref(), &pending.text())?;
+    *file = pending;
+    Ok(())
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -205,11 +448,11 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// panel (the native Metal one does, `winmac_gpu::overlay`); where none is
 /// drawn the menu's key does nothing, and the file alone sets the options.
 pub fn load(path: PathBuf, drawn: bool) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let text = match read_settings(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
             let text = file::default_text();
-            match save(&path, &text) {
+            match save(&path, None, &text) {
                 Ok(()) => println!("settings       {} written with its defaults", path.display()),
                 Err(e) => tracing::warn!("settings: {} not written ({e}), the defaults are used", path.display()),
             }
@@ -244,7 +487,10 @@ pub fn load(path: PathBuf, drawn: bool) {
             ),
         }
     }
-    for o in &opts {
+    // The launcher also supplies defaults. Only explicit switches override
+    // the saved choice for this launch. Keep the file and live menu editable.
+    for o in &mut opts {
+        o.wanted = launch_pick(o.def.target, o.wanted, |key| std::env::var(key).as_deref() == Ok("1"));
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
@@ -261,5 +507,578 @@ pub fn load(path: PathBuf, drawn: bool) {
             format!("{} of {} options set: {}", set.len(), opts.len(), set.join(", "))
         }
     );
+    opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
     *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("winmac-settings-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("settings.ini")
+    }
+
+    #[test]
+    fn read_settings_rejects_nul_bytes_and_handles_missing() {
+        let path = temp_settings_path("nul");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_settings(&path).unwrap(), None);
+
+        std::fs::write(&path, b"frame_counter = on\0").unwrap();
+        let err = read_settings(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_rejects_stale_previous_snapshot() {
+        let path = temp_settings_path("stale");
+        std::fs::write(&path, "frame_counter = on\n").unwrap();
+        let err = save(&path, Some("frame_counter = off\n"), "frame_counter = default\n").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "frame_counter = on\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hdr_sliders_are_three_numbers_in_the_guides_order() {
+        assert_eq!(hdr_sliders("1300/15/45"), Some([1300, 15, 45]));
+        assert_eq!(hdr_sliders(" 600 / 50 / 50 "), Some([600, 50, 50]));
+        for wrong in ["", "1300", "1300/15", "1300/15/45/1", "0/15/45", "20000/15/45", "1300/101/45", "1300/15/-1", "a/b/c"] {
+            assert_eq!(hdr_sliders(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_title_that_never_takes_the_sliders_is_asked_a_few_times_only() {
+        let asked = AtomicU32::new(0);
+        assert_eq!((0..100_000).filter(|_| ask_again(&asked)).count(), HDR_ASKS as usize);
+        assert_eq!(asked.load(Ordering::Relaxed), HDR_ASKS + 1);
+    }
+
+    #[test]
+    fn hdr_sliders_go_where_the_title_keeps_them() {
+        // The order written is the order asked for, each at its own place.
+        assert_eq!(HDR_SLIDERS_AT, [0x484, 0x488, 0x474]);
+        assert!(HDR_SLIDERS_AT.iter().all(|at| at + 4 <= 0x6F8));
+    }
+
+    /// The title's part: an apply compares the current block with the one it is given and then copies that over it; a change
+    /// of a slider is heard only once its graphics have started.
+    #[test]
+    fn the_title_takes_the_hdr_sliders_over_once_it_listens() {
+        const CURRENT: usize = 0x848;
+        let listener = std::sync::atomic::AtomicU64::new(0);
+        let white = std::sync::atomic::AtomicI32::new(300);
+        let heard = std::cell::RefCell::new(Vec::new());
+        let mut manager = vec![0u8; CURRENT + 0x6F8];
+        let at = manager.as_mut_ptr() as usize;
+        let sliders = HdrTaking {
+            asked: Some([1300, 15, 45]),
+            current_at: CURRENT,
+            listener: &raw const listener as usize,
+            paper_white: &raw const white as usize,
+        };
+        let put = |block: *mut u8, values: [u32; 3]| {
+            for (at, value) in HDR_SLIDERS_AT.into_iter().zip(values) {
+                // SAFETY: inside a block of 0x6F8 bytes.
+                unsafe { block.add(at).cast::<u32>().write_unaligned(value) };
+            }
+        };
+        let apply = |given: &[u8]| {
+            let current = (at + CURRENT) as *mut u8;
+            // SAFETY: both blocks are 0x6F8 bytes.
+            unsafe {
+                let (old, new) = (hdr_sliders_of(current), hdr_sliders_of(given.as_ptr()));
+                std::ptr::copy_nonoverlapping(given.as_ptr(), current, given.len());
+                if listener.load(Ordering::Relaxed) != 0 && old != new {
+                    heard.borrow_mut().push(new);
+                }
+            }
+        };
+        let mut given = vec![0u8; 0x6F8];
+        put(given.as_mut_ptr(), [1300, 15, 45]);
+        // The first apply: nobody listens yet, and the block is left as it is.
+        // SAFETY: the blocks above.
+        assert!(!unsafe { sliders.differ(at, given.as_ptr()) });
+        apply(&given);
+        // Then the title listens. By itself it would hear nothing: the values are there already.
+        listener.store(0x25f_3140, Ordering::Relaxed);
+        apply(&given);
+        assert!(heard.borrow().is_empty() && sliders.heard());
+        // SAFETY: as above.
+        assert!(unsafe { sliders.differ(at, given.as_ptr()) });
+        apply(&given);
+        assert_eq!(*heard.borrow(), [[1300, 15, 45]], "with the values asked for, all three");
+        // SAFETY: as above.
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 15, 45], "and nothing else stays");
+        assert_eq!(sliders.paper_white(), 300);
+        // The current block itself, or one without the values asked for (another layout): hands off.
+        // SAFETY: as above.
+        assert!(!unsafe { sliders.differ(at, (at + CURRENT) as *const u8) });
+        put(given.as_mut_ptr(), [1000, 50, 50]);
+        // SAFETY: as above.
+        assert!(!unsafe { sliders.differ(at, given.as_ptr()) });
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 15, 45]);
+        // No black level asked for: the other one is still one a slider can hold.
+        put(given.as_mut_ptr(), [600, 0, 100]);
+        let none = HdrTaking { asked: Some([600, 0, 100]), ..sliders };
+        // SAFETY: as above.
+        assert!(unsafe { none.differ(at, given.as_ptr()) });
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 1, 45]);
+        // Nothing asked for: the title's own values, whatever they are, and never those no slider holds.
+        let own = HdrTaking { asked: None, ..sliders };
+        put(given.as_mut_ptr(), [1000, 50, 50]);
+        // SAFETY: as above.
+        assert!(unsafe { own.differ(at, given.as_ptr()) });
+        apply(&given);
+        assert_eq!(heard.borrow().last(), Some(&[1000, 50, 50]));
+        put(given.as_mut_ptr(), [1000, 50, 5000]);
+        // SAFETY: as above.
+        assert!(!unsafe { own.differ(at, given.as_ptr()) });
+    }
+
+    #[test]
+    fn save_choice_preserves_concurrent_disk_edits() {
+        let path = temp_settings_path("merge");
+        let initial = file::default_text();
+        std::fs::write(&path, &initial).unwrap();
+        let mut stale_in_mem = file::File::parse(&initial);
+
+        // Simulate an external editor (e.g. WinMac.app) changing another key on disk.
+        let mut disk = file::File::parse(&initial);
+        let other = &SETTINGS[0];
+        let target = &SETTINGS[1];
+        disk.set(other.key, other.choices[0].text, other.page);
+        std::fs::write(&path, disk.text()).unwrap();
+
+        // Now save an F10 choice for `target` using the stale in-memory file.
+        save_choice(&path, &mut stale_in_mem, target, target.choices[0].text).unwrap();
+
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        let parsed = file::File::parse(&final_text);
+        let other_val = parsed.entries().find(|e| e.key == other.key).map(|e| e.value);
+        let target_val = parsed.entries().find(|e| e.key == target.key).map(|e| e.value);
+        assert_eq!(other_val, Some(other.choices[0].text));
+        assert_eq!(target_val, Some(target.choices[0].text));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// First-person horizontal FOV in degrees (`f32::to_bits`), or 0 for the title's default.
+static FIRST_PERSON_FOV: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the configured first-person horizontal FOV (70..=120 degrees), if set.
+pub fn first_person_fov() -> Option<f32> {
+    let bits = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    if bits == 0 {
+        std::env::var("WINMAC_FIRST_PERSON_FOV")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (70.0..=120.0).contains(v))
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+/// Toggles first-person view (`F7`) and updates the live F10 option if loaded.
+pub fn toggle_first_person() {
+    let on = crate::firstperson::toggle();
+    if let Some(s) = state().as_mut()
+        && let Some(opt) = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)
+    {
+        opt.wanted = Some(usize::from(on));
+    }
+}
+
+
+fn screen_effect_env(effect: ScreenEffect) -> &'static str {
+    match effect {
+        ScreenEffect::Vignette => "WINMAC_VIGNETTE",
+        ScreenEffect::DarkEdges => "WINMAC_DARK_EDGES",
+        ScreenEffect::DepthOfField => "WINMAC_DEPTH_OF_FIELD",
+        ScreenEffect::HeatHaze => "WINMAC_HEAT_HAZE",
+        ScreenEffect::AimVignette => "WINMAC_AIM_VIGNETTE",
+    }
+}
+
+fn screen_effect_bit(effect: ScreenEffect) -> u8 {
+    match effect {
+        ScreenEffect::Vignette => 0,
+        ScreenEffect::DarkEdges => 1,
+        ScreenEffect::DepthOfField => 2,
+        ScreenEffect::HeatHaze => 3,
+        ScreenEffect::AimVignette => 4,
+    }
+}
+
+fn motion_blur_env(mb: MotionBlur) -> &'static str {
+    match mb {
+        MotionBlur::Enabled => "WINMAC_MOTION_BLUR",
+        MotionBlur::Limit => "WINMAC_MOTION_BLUR_LIMIT",
+        MotionBlur::Scale => "WINMAC_MOTION_BLUR_SCALE",
+    }
+}
+
+static SCREEN_EFFECTS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 0 = default (title's own), 1 = off, 2 = on.
+static MOTION_BLUR_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// f32 bits, or 0 for title default.
+static MOTION_BLUR_LIMIT: AtomicU32 = AtomicU32::new(0);
+/// f32 bits, or 0 for title default.
+static MOTION_BLUR_SCALE: AtomicU32 = AtomicU32::new(0);
+/// A setting the title keeps in its settings block changed (motion blur, frame-rate limit): written at
+/// the title's next `needs_update`.
+static TITLE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The frame-rate limit asked for (frames a second), 0 for the title's own.
+static FRAME_RATE: AtomicU32 = AtomicU32::new(0);
+/// The title's own frame-rate limit, read before the first one of ours replaced it (0 before then).
+static TITLE_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
+/// Offset of `video.frameRateLimit` (u32, frames a second) in the title's settings block. The title makes
+/// its frame interval and its game clock's least step from it at every apply.
+const FRAME_RATE_AT: usize = 0x660;
+
+/// `WINMAC_FRAME_RATE`: a whole number of frames a second.
+fn frame_rate_env() -> Option<u32> {
+    std::env::var("WINMAC_FRAME_RATE").ok().and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// Writes the frame-rate limit into the title's settings block, or puts the title's own back.
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block.
+unsafe fn apply_frame_rate(settings: *mut u8) {
+    // SAFETY: the caller's block; FRAME_RATE_AT + 4 is inside its 0x6F8 bytes.
+    let at = unsafe { settings.add(FRAME_RATE_AT) }.cast::<u32>();
+    let held = unsafe { at.read_unaligned() };
+    // The title's own values are small whole rates: anything else means another layout.
+    if !(1..=1000).contains(&held) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(held, "frame-rate limit: the settings block does not hold a rate where expected; left alone"));
+        return;
+    }
+    let fps = FRAME_RATE.load(Ordering::Acquire);
+    if fps != 0 {
+        let _ = TITLE_FRAME_RATE.compare_exchange(0, held, Ordering::AcqRel, Ordering::Acquire);
+        if held != fps {
+            // SAFETY: as above.
+            unsafe { at.write_unaligned(fps) };
+            let own = TITLE_FRAME_RATE.load(Ordering::Acquire);
+            tracing::info!(fps, was = held, title_own = own, "frame-rate limit given to the title's settings");
+        }
+    } else {
+        let own = TITLE_FRAME_RATE.swap(0, Ordering::AcqRel);
+        if own != 0 && held != own {
+            // SAFETY: as above.
+            unsafe { at.write_unaligned(own) };
+            tracing::info!(fps = own, "frame-rate limit: the title's own put back");
+        }
+    }
+}
+
+/// Offsets of the title's three HDR sliders (u32) in its settings block: most brightness in nits, black levels and paper
+/// white (0 to 100 both).
+const HDR_SLIDERS_AT: [usize; 3] = [0x484, 0x488, 0x474];
+/// The most each of them can hold.
+const HDR_SLIDERS_MOST: [u32; 3] = [10_000, 100, 100];
+
+/// `WINMAC_HDR_SLIDERS=<most brightness>/<black levels>/<paper white>`, in the order the guides give them.
+fn hdr_sliders(asked: &str) -> Option<[u32; 3]> {
+    let mut values = [0; 3];
+    let mut parts = asked.split('/');
+    for (value, most) in values.iter_mut().zip(HDR_SLIDERS_MOST) {
+        *value = parts.next()?.trim().parse().ok().filter(|v| *v <= most)?;
+    }
+    (parts.next().is_none() && values[0] > 0).then_some(values)
+}
+
+/// The HDR sliders `WINMAC_HDR_SLIDERS` asks for. Without it the title gets those of its own settings ([`HdrTaking`]).
+fn hdr_sliders_asked() -> Option<[u32; 3]> {
+    static ASKED: std::sync::OnceLock<Option<[u32; 3]>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let text = std::env::var("WINMAC_HDR_SLIDERS").ok().filter(|v| !v.trim().is_empty())?;
+        let values = hdr_sliders(&text);
+        if values.is_none() {
+            tracing::warn!(text, "WINMAC_HDR_SLIDERS: not <1 to 10000>/<0 to 100>/<0 to 100>; the title's own stay");
+        }
+        values
+    })
+}
+
+/// The three sliders a settings block holds.
+///
+/// # Safety
+/// `settings` must point to a settings block of the title's.
+unsafe fn hdr_sliders_of(settings: *const u8) -> [u32; 3] {
+    // SAFETY: the caller's block; the three lie inside its 0x6F8 bytes.
+    HDR_SLIDERS_AT.map(|at| unsafe { settings.add(at).cast::<u32>().read_unaligned() })
+}
+
+/// Writes the HDR sliders asked for into the title's settings block ([`HdrTaking`] sees to it that the title uses them).
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block.
+unsafe fn apply_hdr_sliders(settings: *mut u8) {
+    let Some(asked) = hdr_sliders_asked() else { return };
+    // SAFETY: the caller's block.
+    let held = unsafe { hdr_sliders_of(settings) };
+    // Anything a slider cannot hold means another layout.
+    if held.iter().zip(HDR_SLIDERS_MOST).any(|(held, most)| *held > most) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?held, "WINMAC_HDR_SLIDERS: the settings block does not hold the sliders where expected; left alone"));
+        return;
+    }
+    if held != asked {
+        for (at, value) in HDR_SLIDERS_AT.iter().zip(asked) {
+            // SAFETY: as above.
+            unsafe { settings.add(*at).cast::<u32>().write_unaligned(value) };
+        }
+        tracing::info!(?asked, was = ?held, "WINMAC_HDR_SLIDERS: most brightness, black levels, paper white given to the title's settings");
+    }
+}
+
+/// How the title comes to use its HDR sliders. Its tone curve starts at 1000 nits, 300 nits of paper white and no black
+/// level, whatever its menu shows. A function of its own changes that, and an apply calls it when the sliders in the block
+/// it is given differ from those in the current one. The title puts that function in its place only when its graphics
+/// start, after the first apply, so sliders that are there from the beginning never differ from then on.
+///
+/// So once the function is there, the current block gets another black level just before an apply: it is only compared, and
+/// overwritten in the same apply. And one apply is asked for, in case the title makes none of its own.
+///
+/// Without `WINMAC_HDR_SLIDERS` this is done once with the title's own values, while it draws HDR10: else its picture is
+/// darker than its menu says (300 nits of paper white where 1000 / 50 / 50 stands for 465).
+#[derive(Debug, Clone, Copy)]
+struct HdrTaking {
+    /// `None`: whatever the title's settings hold.
+    asked: Option<[u32; 3]>,
+    /// Of the current block in the manager.
+    current_at: usize,
+    /// Addresses: where that function is noted (0 before), and the paper white in use, in nits.
+    listener: usize,
+    paper_white: usize,
+}
+
+impl HdrTaking {
+    fn new() -> Option<Self> {
+        let asked = hdr_sliders_asked();
+        let own = || !HDR_TAKEN.load(Ordering::Acquire) && winmac_gpu::hdr::standing() == winmac_gpu::hdr::Standing::Hdr;
+        if asked.is_none() && !own() {
+            return None;
+        }
+        let (&(current_at, _), &[listener, paper_white]) = (SETTINGS_MGR.get()?, HDR_PLACES.get()?);
+        Some(Self { asked, current_at, listener, paper_white })
+    }
+
+    /// Whether the title would hear of a change.
+    fn heard(&self) -> bool {
+        // SAFETY: a word of the title's data (`hook_hdr_sliders`), written by its other threads.
+        unsafe { (*(self.listener as *const std::sync::atomic::AtomicU64)).load(Ordering::Acquire) != 0 }
+    }
+
+    /// `settings`, with the sliders asked for in it, is about to be applied to `manager`: whether the title will take them.
+    ///
+    /// # Safety
+    /// As for [`applying`]; `manager` is the title's settings manager.
+    unsafe fn differ(&self, manager: usize, settings: *const u8) -> bool {
+        let current = (manager + self.current_at) as *mut u8;
+        // SAFETY: the caller's.
+        let given = unsafe { hdr_sliders_of(settings) };
+        let right = match self.asked {
+            Some(asked) => given == asked,
+            // Values no slider holds mean another layout: hands off.
+            None => given[0] > 0 && given.iter().zip(HDR_SLIDERS_MOST).all(|(v, most)| *v <= most),
+        };
+        if !self.heard() || settings == current || !right {
+            return false;
+        }
+        let other = if given[1] == 0 { 1 } else { given[1] - 1 };
+        // SAFETY: the current block, on the thread that is about to overwrite it.
+        unsafe { current.add(HDR_SLIDERS_AT[1]).cast::<u32>().write_unaligned(other) };
+        true
+    }
+
+    fn paper_white(&self) -> i32 {
+        // SAFETY: a word of the title's data (`hook_hdr_sliders`).
+        unsafe { (*(self.paper_white as *const std::sync::atomic::AtomicI32)).load(Ordering::Relaxed) }
+    }
+}
+
+/// Applies asked for so that the title takes the sliders. One is enough; a title that does not take them is left alone after
+/// a few, as each apply sets its graphics up again.
+static HDR_ASKED: AtomicU32 = AtomicU32::new(0);
+
+fn ask_again(asked: &AtomicU32) -> bool {
+    let n = asked.fetch_add(1, Ordering::AcqRel);
+    if n == HDR_ASKS {
+        tracing::warn!("HDR sliders: the title does not take them over; its picture may be darker than its menu says");
+    }
+    // Held just past the limit, so that it never comes round again.
+    asked.fetch_min(HDR_ASKS + 1, Ordering::AcqRel);
+    n < HDR_ASKS
+}
+const HDR_ASKS: u32 = 8;
+
+/// Where the title keeps what [`HdrTaking`] looks at.
+static HDR_PLACES: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+/// The title has taken the sliders asked for.
+static HDR_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records where the title notes the function that takes its HDR sliders over, and the paper white in use (addresses).
+pub fn hook_hdr_sliders(listener: usize, paper_white: usize) {
+    let _ = HDR_PLACES.set([listener, paper_white]);
+}
+
+/// HDR is off in the menu of a title that started with it, as of its last apply.
+static HDR_HELD_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `WINMAC_HDR=swap`: HDR off for 8 s, on for 8 s, to compare them.
+static HDR_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn swap_hdr() {
+    static START: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    let asked = || std::env::var("WINMAC_HDR").is_ok_and(|v| v.trim() == "swap").then(std::time::Instant::now);
+    if let Some(start) = START.get_or_init(asked) {
+        let off = start.elapsed().as_secs() / 8 % 2 == 1;
+        if HDR_SWAPPED.swap(off, Ordering::AcqRel) != off {
+            TITLE_DIRTY.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Whether the title is to take its screen for one without HDR (the hook on its question). It changes with an apply only,
+/// which picks the output's format and colour space by it, so the picture and what it is said to be change together.
+pub fn hdr_held_off() -> bool {
+    HDR_HELD_OFF.load(Ordering::Acquire)
+}
+
+/// The title applies `settings` to `manager` with `apply`: what it is given is ours first ([`applying`]), and the HDR sliders
+/// asked for are taken over with it.
+///
+/// # Safety
+/// `manager` is the title's settings manager and `settings` a writable settings block, on the applying thread.
+pub unsafe fn applied(manager: usize, settings: *mut u8, apply: impl FnOnce() -> u64) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { applying(settings) };
+    let off = winmac_gpu::hdr::standing() == winmac_gpu::hdr::Standing::Hdr
+        && (!winmac_gpu::hdr::wanted() || HDR_SWAPPED.load(Ordering::Acquire));
+    if HDR_HELD_OFF.swap(off, Ordering::AcqRel) != off {
+        tracing::info!(on = !off, "HDR: the title applies its settings again with HDR turned on or off");
+    }
+    let sliders = HdrTaking::new().filter(|_| manager != 0 && !settings.is_null());
+    // SAFETY: the caller's.
+    let takes = sliders.filter(|s| unsafe { s.differ(manager, settings) });
+    let result = apply();
+    if let Some(sliders) = takes
+        && !HDR_TAKEN.swap(true, Ordering::AcqRel)
+    {
+        // SAFETY: the caller's block, which the title has just read.
+        let values = unsafe { hdr_sliders_of(settings) };
+        tracing::info!(?values, own = sliders.asked.is_none(), paper_white_nits = sliders.paper_white(), "HDR sliders: the title has taken them over (most brightness, black levels, paper white)");
+    }
+    result
+}
+
+static SETTINGS_MGR: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+fn publish_postfx_strips() {
+    let bits = SCREEN_EFFECTS_OFF.load(Ordering::Acquire);
+    winmac_gpu::postfx::set_settings_strips(
+        bits & (1 << 0) != 0,
+        bits & (1 << 1) != 0,
+        bits & (1 << 2) != 0,
+        bits & (1 << 3) != 0,
+    );
+}
+
+/// Whether `effect` should be kept (true) or stripped/disabled (false).
+/// Explicit `WINMAC_*` env vars win over `settings.ini`.
+pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    if let Ok(v) = std::env::var(screen_effect_env(effect))
+        && !v.trim().is_empty()
+    {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    let bit = 1u8 << screen_effect_bit(effect);
+    SCREEN_EFFECTS_OFF.load(Ordering::Acquire) & bit == 0
+}
+
+/// Records the title's settings manager layout once detoured.
+pub fn hook_manager(current_at: usize, pending_flag_at: usize) {
+    let _ = SETTINGS_MGR.set((current_at, pending_flag_at));
+}
+
+/// Applies configured motion blur, frame-rate limit and HDR slider overrides into the title's 0x6F8-byte settings block.
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block on the applying thread.
+pub unsafe fn applying(settings: *mut u8) {
+    if settings.is_null() {
+        return;
+    }
+    // SAFETY: the caller's block.
+    unsafe { apply_frame_rate(settings) };
+    // SAFETY: the caller's block.
+    unsafe { apply_hdr_sliders(settings) };
+    // SAFETY: the caller's block.
+    unsafe { crate::title_fields::applying(settings) };
+    let enabled = match MOTION_BLUR_ENABLED.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => std::env::var("WINMAC_MOTION_BLUR").ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        }),
+    };
+    if let Some(on) = enabled {
+        // SAFETY: offset 0x56C is `advancedGraphics.motionBlur` (bool).
+        unsafe { settings.add(0x56C).write_unaligned(u8::from(on)) };
+    }
+    let limit = match MOTION_BLUR_LIMIT.load(Ordering::Acquire) {
+        0 => std::env::var("WINMAC_MOTION_BLUR_LIMIT").ok().and_then(|v| v.trim().parse::<f32>().ok()),
+        bits => Some(f32::from_bits(bits)),
+    };
+    if let Some(v) = limit {
+        // SAFETY: offset 0x570 is `advancedGraphics.motionBlurLimit` (f32).
+        unsafe { (settings.add(0x570) as *mut f32).write_unaligned(v) };
+    }
+    let scale = match MOTION_BLUR_SCALE.load(Ordering::Acquire) {
+        0 => std::env::var("WINMAC_MOTION_BLUR_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()),
+        bits => Some(f32::from_bits(bits)),
+    };
+    if let Some(v) = scale {
+        // SAFETY: offset 0x574 is `advancedGraphics.motionBlurScale` (f32).
+        unsafe { (settings.add(0x574) as *mut f32).write_unaligned(v) };
+    }
+}
+
+/// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur or
+/// frame-rate limit settings changed, or the title can take the HDR sliders asked for now, writes
+/// them into the manager's current block and marks an update pending.
+///
+/// # Safety
+/// `manager` must be a valid pointer to the title's frame settings manager.
+pub unsafe fn asking(manager: usize) {
+    if let Some(&[_, paper_white]) = HDR_PLACES.get()
+        && winmac_gpu::hdr::standing() == winmac_gpu::hdr::Standing::Hdr
+    {
+        // SAFETY: a word of the title's data (`hook_hdr_sliders`).
+        winmac_gpu::hdr::title_white(unsafe { (*(paper_white as *const std::sync::atomic::AtomicI32)).load(Ordering::Relaxed) });
+        swap_hdr();
+    }
+    let sliders = !HDR_TAKEN.load(Ordering::Acquire) && HdrTaking::new().is_some_and(|s| s.heard()) && ask_again(&HDR_ASKED);
+    if manager == 0 || !(TITLE_DIRTY.swap(false, Ordering::AcqRel) | sliders) {
+        return;
+    }
+    let Some(&(current_at, pending_flag_at)) = SETTINGS_MGR.get() else {
+        return;
+    };
+    // SAFETY: `manager + current_at` is the live settings block, `pending_flag_at` triggers re-apply.
+    unsafe {
+        applying((manager + current_at) as *mut u8);
+        ((manager + pending_flag_at) as *mut u8).write_unaligned(1);
+    }
 }
