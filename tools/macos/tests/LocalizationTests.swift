@@ -18,6 +18,70 @@ struct LocalizationTests {
         return dict
     }
 
+    static func savedNames(_ defaults: UserDefaults, chinese: Bool) throws {
+        let title = "1080p, Balanced, no rays"
+        let localized = chinese ? "1080p, 均衡, 无光线追踪" : title
+        let settings = Settings()
+        let store = SavedConfigs(defaults: defaults)
+        store.add(SavedConfig(name: "My 100% run", from: settings))
+        store.add(SavedConfig(name: title, from: settings))
+        store.add(SavedConfig(from: settings))
+        let loaded = SavedConfigs(defaults: defaults)
+        precondition(loaded.items.map(\.displayName) == [localized, title, "My 100% run"])
+        var auto = loaded.items[0]
+        precondition(auto.name == title && auto.hasGeneratedTitle)
+        auto.rename(title)
+        loaded.update(auto)
+        let renamed = SavedConfigs(defaults: defaults).items[0]
+        precondition(!renamed.hasGeneratedTitle && renamed.displayName == title)
+        precondition(SavedConfig(switches: [:]).displayName == localized)
+        precondition(SavedConfig(name: title, switches: [:]).displayName == title)
+
+        // A pre-localization save cannot tell us whether the player typed the title.
+        let legacy = #"{"id":"BE071E2B-198A-454C-8101-CF317318411E","name":"1080p, Balanced, no rays","created":0,"values":{},"extra":{},"backup":false}"#
+        let old = try JSONDecoder().decode(SavedConfig.self, from: Data(legacy.utf8))
+        precondition(!old.hasGeneratedTitle && old.displayName == title)
+
+        let custom = SavedConfig(before: "a benchmark", from: settings)
+        var backup = SavedConfig(before: "a benchmark", from: settings, localizeLabel: true)
+        precondition(custom.displayName == (chinese ? "应用 a benchmark 前" : "Before a benchmark"))
+        precondition(backup.displayName == (chinese ? "应用 基准测试 前" : "Before a benchmark"))
+        backup.rename(title)
+        precondition(!backup.backup && backup.displayName == title)
+    }
+
+    static func padMessages(chinese: Bool) {
+        let prefix = PadOptions.prefix
+        var pad = Settings(values: [prefix: "0", "WINMAC_HOST_PADS": "1"])
+        func check(_ suffix: String, _ dialog: String, _ list: String) {
+            let key = prefix + suffix
+            precondition(pad.padDisabledReason(key) == dialog, key)
+            precondition(pad.blocked(key) == list, key)
+            precondition(!pad.padActive(key), key)
+        }
+        check("_GRIP", chinese ? "请在“基本”中开启“原生输入”。" : "Turn on Native input under Basic.",
+              chinese ? "请开启“原生 DualSense 输入”。" : "Turn on Native DualSense input.")
+        pad.values[prefix] = "1"
+        pad.values[prefix + "_FEEDBACK"] = "0"
+        check("_GRIP", chinese ? "请在“高级”→“输入与提示”中开启“原生反馈”。" : "Turn on Native feedback under Advanced → Input and prompts.",
+              chinese ? "请开启“原生反馈”。" : "Turn on Native feedback.")
+        pad.values[prefix + "_FEEDBACK"] = "1"
+        precondition(pad.blocked(prefix + "_GRIP") == nil && pad.padDisabledReason(prefix + "_GRIP") == nil)
+        pad.values[prefix + "_NOTCH"] = "1"
+        pad.values[prefix + "_BRAKE"] = "0"
+        pad.values[prefix + "_EFFECTS"] = "0"
+        check("_EARLY_BRAKE", chinese ? "请在上方开启“制动阻力”和“游戏效果”。" : "Turn on Brake resistance and Game effects above.",
+              chinese ? "请开启“制动阻力”和“游戏效果”。" : "Turn on Brake resistance and Game effects.")
+        pad.values[prefix + "_CONTROLLER_SPEAKER"] = "0"
+        pad.values[prefix + "_AUDIO"] = "1"
+        pad.values[prefix + "_SPEAKER"] = "0"
+        check("_SCANNER", chinese ? "如需使用警用频道，请在“基本”中开启“手柄扬声器”。" : "Turn on Controller speaker under Basic to use the police scanner.",
+              chinese ? "请开启“手柄扬声器”。" : "Turn on Controller speaker.")
+        pad.values[prefix + "_CONTROLLER_SPEAKER"] = "1"
+        check("_SCANNER", chinese ? "请在“高级”→“手势、USB 与诊断”中开启“试用 USB 扬声器”。" : "Turn on USB speaker trial under Advanced → Gestures, USB and diagnostics.",
+              chinese ? "请开启“试用 USB 扬声器”。" : "Turn on USB speaker trial.")
+    }
+
     static func main() throws {
         let en = try table("en")
         let zh = try table("zh-Hans")
@@ -64,6 +128,8 @@ struct LocalizationTests {
         }
 
         let chinese = CommandLine.arguments.last == "zh-Hans"
+        try savedNames(defaults, chinese: chinese)
+        padMessages(chinese: chinese)
         precondition(L("Play") == (chinese ? "游玩" : "Play"))
         precondition(renderQuality.defaultLabel == (chinese ? "均衡 (58%)" : "Balanced (58%)"))
         precondition(LF("Add %@", "100% %@") == (chinese ? "添加 100% %@" : "Add 100% %@"))

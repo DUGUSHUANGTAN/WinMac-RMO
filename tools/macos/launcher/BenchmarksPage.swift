@@ -244,7 +244,7 @@ struct BenchmarksPage: View {
 
     private func use(_ run: BenchmarkRun) {
         guard let switches = run.result.switches else { return }
-        SavedConfigs().add(SavedConfig(name: "Before \(run.result.name ?? "a benchmark")", from: s.settings, backup: true))
+        SavedConfigs().add(SavedConfig(before: run.result.name ?? "a benchmark", from: s.settings, localizeLabel: run.result.name == nil))
         s.settings = ConfigMapping.apply(switches, to: s.settings)
         store.message = LF("You now play with the settings of “%@”. Your earlier ones are in Configs → My configs.", run.result.name ?? L("this run"))
     }

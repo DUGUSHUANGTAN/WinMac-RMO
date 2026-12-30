@@ -309,7 +309,10 @@ enum ConfigMapping {
 
 struct SavedConfig: Codable, Identifiable, Equatable {
     var id = UUID()
-    var name: String
+    private(set) var name: String
+    // Local metadata only. Older saves and player-supplied names have no source marker.
+    private enum NameSource: String, Codable { case title, backup, localizedBackup }
+    private var nameSource: NameSource?
     var created = Date()
     var values: [String: String]
     var extra: [String: String]
@@ -318,18 +321,37 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     /// The community id once it was shared.
     var sharedID: String?
 
-    init(name: String, from settings: Settings, backup: Bool = false) {
-        self.name = name
+    init(name: String? = nil, from settings: Settings) {
+        self.name = name ?? ConfigTitle.of(ConfigMapping.switches(from: settings))
+        nameSource = name == nil ? .title : nil
         values = settings.values
         extra = settings.extra
-        self.backup = backup
     }
 
-    init(name: String, switches: [String: String]) {
-        let applied = ConfigMapping.apply(switches, to: Settings())
-        self.name = name
-        values = applied.values
-        extra = applied.extra
+    init(name: String? = nil, switches: [String: String]) {
+        self.init(name: name ?? ConfigTitle.of(switches), from: ConfigMapping.apply(switches, to: Settings()))
+        nameSource = name == nil ? .title : nil
+    }
+
+    init(before label: String, from settings: Settings, localizeLabel: Bool = false) {
+        self.init(name: "Before \(label)", from: settings)
+        backup = true
+        nameSource = localizeLabel ? .localizedBackup : .backup
+    }
+
+    var hasGeneratedTitle: Bool { nameSource == .title }
+
+    var displayName: String {
+        if hasGeneratedTitle { return ConfigTitle.of(switches, localized: true) }
+        guard backup, nameSource != nil, name.hasPrefix("Before ") else { return name }
+        let label = String(name.dropFirst("Before ".count))
+        return LF("Before %@", nameSource == .localizedBackup ? L(label) : label)
+    }
+
+    mutating func rename(_ newName: String) {
+        name = newName
+        nameSource = nil
+        backup = false
     }
 
     /// Restores these launch options; the game and its folder stay as they are.

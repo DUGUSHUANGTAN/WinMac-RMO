@@ -204,7 +204,7 @@ struct PlayPage: View {
     private func choose(_ goal: Goal, current: Goal?) {
         guard goal != current else { return }
         let own = current == nil && Goal.managed.contains { s.settings.values[$0] != nil }
-        if own { SavedConfigs().add(SavedConfig(name: "Before \(goal.name)", from: s.settings, backup: true)) }
+        if own { SavedConfigs().add(SavedConfig(before: goal.name, from: s.settings, localizeLabel: true)) }
         s.settings = goal.apply(to: s.settings, ram: ram)
         kept = own ? LF("Your own settings are kept in Configs → My configs as “Before %@”.", L(goal.name)) : nil
     }

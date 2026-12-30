@@ -2226,8 +2226,10 @@
 "Try another word, or type a full WINMAC_ name to add a switch of your own." = "请换个关键词，或输入以 WINMAC_ 开头的完整名称来添加自定义开关。";
 "Tuning guide" = "调优指南";
 "Turn off hang check" = "禁用卡死检测";
+"Turn on %@ and %@." = "请开启“%@”和“%@”。";
 "Turn on %@ first." = "请先开启“%@”。";
 "Turn on %@ under Advanced → Gestures, USB and diagnostics." = "请在“高级”→“手势、USB 与诊断”中开启“%@”。";
+"Turn on %@." = "请开启“%@”。";
 "Turn on Adaptive triggers for driving under Basic." = "请在“基本”中开启“驾驶自适应扳机”。";
 "Turn on Brake resistance above." = "请在上方开启“制动阻力”。";
 "Turn on Brake resistance and Game effects above." = "请在上方开启“制动阻力”和“游戏效果”。";

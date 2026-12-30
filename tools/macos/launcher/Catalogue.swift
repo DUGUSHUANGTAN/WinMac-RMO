@@ -182,9 +182,7 @@ extension Settings {
     func blocked(_ key: String) -> String? {
         if ignoredOverrides.contains(key) { return L("Hardware rays decides this one, so your value is left out.") }
         if PadOptions.keys.contains(key) {
-            // The DualSense dialog says where an option is in the dialog. Here every option is in one list.
-            return padDisabledReason(key)?.replacingOccurrences(of: #" (above|under [^.]*)\.$"#, with: ".", options: .regularExpression)
-                .replacingOccurrences(of: "Native input", with: "Native DualSense input")
+            return padDisabledReason(key, page: .allSwitches)
         }
         // Without a shader folder of the player's own Hybrid runs as Hardware rays (`environment`).
         if hybrid.contains(where: { $0.id == key }), values["RAYS"] == "hybrid", environment["RAYS"] != "hybrid" {

@@ -242,14 +242,14 @@ extension Settings {
         }
     }
 
-    func padDisabledReason(_ key: String, parent: [String: String] = PadOptions.inherited) -> String? {
+    enum PadPage { case dialog, allSwitches }
+
+    func padDisabledReason(_ key: String, parent: [String: String] = PadOptions.inherited, page: PadPage = .dialog) -> String? {
         // A saved color can always be cleared. The speaker switch enables its
         // own audio prerequisites, so only the general feedback gates apply.
         if key == PadOptions.rgb && values[key] != nil { return nil }
-        if key == "WINMAC_DUALSENSE_CONTROLLER_SPEAKER" {
-            return padRequirement("WINMAC_DUALSENSE_AUDIO", parent: parent)
-        }
-        return padRequirement(key, parent: parent)
+        let target = key == "WINMAC_DUALSENSE_CONTROLLER_SPEAKER" ? "WINMAC_DUALSENSE_AUDIO" : key
+        return padRequirement(target, parent: parent)?.message(on: page)
     }
 
     var speakerHint: String {
@@ -275,53 +275,102 @@ extension Settings {
         padRequirement(key, parent: parent) == nil
     }
 
+    private enum PadRequirement {
+        case playstation, xbox, controllers, input, feedback, triggers, brakeAndEffects, brake, effectsAbove, effects
+        case audioAbove, audio, scanner, speaker, audioAndTrial, trial
+
+        func message(on page: PadPage) -> String {
+            let list = page == .allSwitches
+            return switch self {
+            case .playstation:
+                L("The PlayStation layout always shows PlayStation prompts. Choose PC to change them.")
+            case .xbox:
+                L("In Controls, set Control layout to PC or Legacy to change button prompts.")
+            case .controllers:
+                L("In Controls, turn on Game controllers.")
+            case .input:
+                list ? LF("Turn on %@.", L("Native DualSense input")) : L("Turn on Native input under Basic.")
+            case .feedback:
+                list ? LF("Turn on %@.", L("Native feedback"))
+                     : L("Turn on Native feedback under Advanced → Input and prompts.")
+            case .triggers:
+                list ? LF("Turn on %@.", L("Adaptive triggers for driving"))
+                     : L("Turn on Adaptive triggers for driving under Basic.")
+            case .brakeAndEffects:
+                list ? LF("Turn on %@ and %@.", L("Brake resistance"), L("Game effects"))
+                     : L("Turn on Brake resistance and Game effects above.")
+            case .brake:
+                list ? LF("Turn on %@.", L("Brake resistance")) : L("Turn on Brake resistance above.")
+            case .effectsAbove:
+                list ? LF("Turn on %@.", L("Game effects")) : L("Turn on Game effects above.")
+            case .effects:
+                list ? LF("Turn on %@.", L("Game effects"))
+                     : L("Turn on Game effects under Advanced → Driving and game effects.")
+            case .audioAbove:
+                list ? LF("Turn on %@.", L("USB audio observer")) : L("Turn on USB audio observer above.")
+            case .audio:
+                list ? LF("Turn on %@.", L("USB audio observer"))
+                     : L("Turn on USB audio observer under Advanced → Gestures, USB and diagnostics.")
+            case .scanner:
+                list ? LF("Turn on %@.", L("Controller speaker"))
+                     : L("Turn on Controller speaker under Basic to use the police scanner.")
+            case .speaker:
+                list ? LF("Turn on %@.", L("Controller speaker"))
+                     : L("Turn on Controller speaker under Basic.")
+            case .audioAndTrial:
+                list ? LF("Turn on %@ and %@.", L("USB audio observer"), L("USB speaker trial"))
+                     : L("Turn on USB audio observer and USB speaker trial under Advanced → Gestures, USB and diagnostics.")
+            case .trial:
+                list ? LF("Turn on %@.", L("USB speaker trial"))
+                     : LF("Turn on %@ under Advanced → Gestures, USB and diagnostics.", L("USB speaker trial"))
+            }
+        }
+    }
+
     // Keep launch eligibility and the instructions for unlocking a row together.
-    private func padRequirement(_ key: String, parent: [String: String]) -> String? {
+    private func padRequirement(_ key: String, parent: [String: String]) -> PadRequirement? {
         let prefix = PadOptions.prefix
         func on(_ suffix: String) -> Bool { padValue(prefix + suffix, parent: parent) == "1" }
         if key == "WINMAC_PROMPTS" {
-            if playstationLayout { return L("The PlayStation layout always shows PlayStation prompts. Choose PC to change them.") }
-            return xboxLayout ? L("In Controls, set Control layout to PC or Legacy to change button prompts.") : nil
+            if playstationLayout { return .playstation }
+            return xboxLayout ? .xbox : nil
         }
         if key == prefix { return nil }
         if padValue("WINMAC_HOST_PADS", parent: parent) == "0" {
-            return L("In Controls, turn on Game controllers.")
+            return .controllers
         }
-        guard on("") else { return L("Turn on Native input under Basic.") }
+        guard on("") else { return .input }
         if key == prefix + "_FEEDBACK" { return nil }
         if padValue(prefix + "_FEEDBACK", parent: parent) == "0" {
-            return L("Turn on Native feedback under Advanced → Input and prompts.")
+            return .feedback
         }
         switch key {
         case "WINMAC_DUALSENSE_EARLY_BRAKE", "WINMAC_DUALSENSE_ADAPTIVE", "WINMAC_DUALSENSE_BRAKE",
              "WINMAC_DUALSENSE_EFFECTS", "WINMAC_DUALSENSE_RESISTANCE", "WINMAC_DUALSENSE_SPEED_LIMITER":
-            guard on("_NOTCH") else { return L("Turn on Adaptive triggers for driving under Basic.") }
+            guard on("_NOTCH") else { return .triggers }
             if key == prefix + "_EARLY_BRAKE" {
-                if !on("_BRAKE") && !on("_EFFECTS") { return L("Turn on Brake resistance and Game effects above.") }
-                if !on("_BRAKE") { return L("Turn on Brake resistance above.") }
-                if !on("_EFFECTS") { return L("Turn on Game effects above.") }
+                if !on("_BRAKE") && !on("_EFFECTS") { return .brakeAndEffects }
+                if !on("_BRAKE") { return .brake }
+                if !on("_EFFECTS") { return .effectsAbove }
             }
             if key == prefix + "_ADAPTIVE" && !on("_EFFECTS") {
-                return L("Turn on Game effects under Advanced → Driving and game effects.")
+                return .effects
             }
         case "WINMAC_DUALSENSE_USB_DETAIL", "WINMAC_DUALSENSE_USB_VOLUME", "WINMAC_DUALSENSE_SPEAKER":
-            if !on("_AUDIO") { return L("Turn on USB audio observer above.") }
+            if !on("_AUDIO") { return .audioAbove }
         case "WINMAC_DUALSENSE_AUDIO_MODE", "WINMAC_DUALSENSE_GAIN":
-            if !on("_AUDIO") { return L("Turn on USB audio observer under Advanced → Gestures, USB and diagnostics.") }
+            if !on("_AUDIO") { return .audio }
         case "WINMAC_DUALSENSE_CONTROLLER_SPEAKER", "WINMAC_DUALSENSE_SCANNER",
              "WINMAC_DUALSENSE_SPEAKER_LEVEL":
             if !on("_AUDIO") || !on("_SPEAKER") {
                 let master = padValue(prefix + "_CONTROLLER_SPEAKER", parent: parent)
                 if master == "0" || (master == nil && !on("_SPEAKER")) {
-                    return key == prefix + "_SCANNER"
-                        ? L("Turn on Controller speaker under Basic to use the police scanner.")
-                        : L("Turn on Controller speaker under Basic.")
+                    return key == prefix + "_SCANNER" ? .scanner : .speaker
                 }
                 if !on("_AUDIO") && !on("_SPEAKER") {
-                    return L("Turn on USB audio observer and USB speaker trial under Advanced → Gestures, USB and diagnostics.")
+                    return .audioAndTrial
                 }
-                let needed = on("_AUDIO") ? L("USB speaker trial") : L("USB audio observer")
-                return LF("Turn on %@ under Advanced → Gestures, USB and diagnostics.", needed)
+                return on("_AUDIO") ? .trial : .audio
             }
         default: break
         }

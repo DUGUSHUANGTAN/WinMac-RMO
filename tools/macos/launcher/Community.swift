@@ -8,15 +8,6 @@ private extension CommunityConfig {
     var displayNote: String { builtinConfigs.contains { $0.id == id && $0.note == note } ? L(note) : note }
 }
 
-private extension SavedConfig {
-    var displayName: String {
-        if name == ConfigTitle.of(switches) { return ConfigTitle.of(switches, localized: true) }
-        guard backup, name.hasPrefix("Before ") else { return name }
-        let original = String(name.dropFirst("Before ".count))
-        return LF("Before %@", original == "a benchmark" || Goal.all.contains { $0.name == original } ? L(original) : original)
-    }
-}
-
 // The Configs page: launch settings shared by the community, sorted for this Mac, and the player's own saved
 // configs. The model and the server client are in CommunityModel.swift.
 
@@ -179,8 +170,7 @@ struct ConfigsPage: View {
             TextField(L("Name"), text: $newName)
             Button(L("Rename")) {
                 if var c = renaming, !newName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    c.name = newName.trimmingCharacters(in: .whitespaces)
-                    c.backup = false
+                    c.rename(newName.trimmingCharacters(in: .whitespaces))
                     store.update(c)
                 }
             }
@@ -190,7 +180,7 @@ struct ConfigsPage: View {
             TextField(L("Name"), text: $newName)
             Button(L("Save")) {
                 let name = newName.trimmingCharacters(in: .whitespaces)
-                store.save(SavedConfig(name: name.isEmpty ? ConfigTitle.of(ConfigMapping.switches(from: s.settings)) : name, from: s.settings))
+                store.save(SavedConfig(name: name.isEmpty ? nil : name, from: s.settings))
                 mineSelection = store.saved.first?.id
             }
             Button(L("Cancel"), role: .cancel) {}
@@ -302,7 +292,7 @@ struct ConfigsPage: View {
                             if c.isNew() { Tag(L("New"), color: mint) }
                             if c.mine { Tag(L("Yours"), color: .purple) }
                         }
-                        Text(c.name == c.title ? (c.author.isEmpty ? L("No name given") : c.displayAuthor) : c.displayName)
+                        Text(c.displayName == c.displayTitle ? (c.author.isEmpty ? L("No name given") : c.displayAuthor) : c.displayName)
                             .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 6)
@@ -339,7 +329,7 @@ struct ConfigsPage: View {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(c.displayTitle).font(.title3.bold()).wraps()
-                        if c.name != c.title { Text(c.displayName).foregroundStyle(.secondary).wraps() }
+                        if c.displayName != c.displayTitle { Text(c.displayName).foregroundStyle(.secondary).wraps() }
                     }
                     HStack(spacing: 6) {
                         if c.verified { Tag(L("Maintainer tested"), color: mint) }
@@ -392,7 +382,7 @@ struct ConfigsPage: View {
 
     private func use(_ name: String, _ switches: [String: String]) {
         let before = s.settings
-        store.save(SavedConfig(name: "Before \(name)", from: before, backup: true))
+        store.save(SavedConfig(before: name, from: before))
         s.settings = ConfigMapping.apply(switches, to: before)
         store.message = LF("You now play with “%@”. Your earlier settings are in My configs.", ConfigTitle.of(switches, localized: true))
         store.undo = before
@@ -438,7 +428,7 @@ struct ConfigsPage: View {
                     }
                     Button(L("Use these settings")) {
                         let before = s.settings
-                        store.save(SavedConfig(name: "Before \(c.name)", from: before, backup: true))
+                        store.save(SavedConfig(before: c.name, from: before))
                         s.settings = c.apply(to: before)
                         store.message = LF("You now play with “%@”. Your earlier settings are in My configs.", c.displayName)
                         store.undo = before
@@ -476,7 +466,7 @@ struct ConfigsPage: View {
                 Spacer()
                 Button(L("Cancel")) { importing = false }.keyboardShortcut(.cancelAction)
                 Button(L("Save")) {
-                    store.save(SavedConfig(name: ConfigTitle.of(found), switches: found))
+                    store.save(SavedConfig(switches: found))
                     mineSelection = store.saved.first?.id
                     importText = ""
                     importing = false
@@ -597,7 +587,7 @@ struct ShareConfigSheet: View {
             }
         }
         .padding(24).frame(width: 700)
-        .onAppear { if name.isEmpty && !config.backup && config.name != title { name = config.name } }
+        .onAppear { if name.isEmpty && !config.backup && !config.hasGeneratedTitle { name = config.name } }
     }
 
     private func field(_ label: String, _ prompt: String, _ text: Binding<String>) -> some View {
