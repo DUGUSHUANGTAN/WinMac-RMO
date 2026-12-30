@@ -21,6 +21,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
+    "CODEOWNERS",
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
@@ -183,6 +184,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             | "tools/macos/launcher/en.lproj/Localizable.strings"
             | "tools/macos/launcher/zh-Hans.lproj/Localizable.strings"
             | "tools/macos/tests/CommunityTests.swift"
+            | "tools/macos/tests/CatalogueTests.swift"
+            | "tools/macos/tests/EngineTests.swift"
+            | "tools/macos/tests/BenchmarkTests.swift"
             | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));
     // The community config server (a Cloudflare Worker, its schema and its page), only in its own folder.

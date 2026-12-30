@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import Foundation
 
 // Resolve once per launch. This preference belongs to the app, never to a game profile.
@@ -51,10 +52,28 @@ func L(_ english: String) -> String { Localization.current.text(english) }
 
 // Only format explicit templates. Percentages in plain labels and values are literal.
 func LF(_ english: String, _ values: String...) -> String {
-    let format = L(english)
-    let parts = format.components(separatedBy: "%@")
-    guard parts.count == values.count + 1, !parts.contains(where: { $0.contains("%") }) else {
-        return String(format: english, arguments: values)
+    func render(_ format: String) -> String? {
+        let parts = format.components(separatedBy: "%@")
+        guard parts.count == values.count + 1, !parts.contains(where: { $0.contains("%") }) else { return nil }
+        return zip(values, parts.dropFirst()).reduce(into: parts[0]) { $0 += $1.0 + $1.1 }
     }
-    return String(format: format, arguments: values)
+    return render(L(english)) ?? render(english) ?? english
+}
+
+// Preserve the emphasis and line breaks of the original SwiftUI string literals.
+func localizedMarkdown(_ key: String) -> AttributedString {
+    let text = L(key)
+    return (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+        ?? AttributedString(text)
+}
+
+// Match known one-argument messages at the UI boundary. Leave unfamiliar tool output verbatim.
+func localizedDiagnostic(_ message: String, templates: [String]) -> String {
+    for template in templates {
+        let parts = template.components(separatedBy: "%@")
+        guard parts.count == 2, message.count >= parts[0].count + parts[1].count,
+              message.hasPrefix(parts[0]), message.hasSuffix(parts[1]) else { continue }
+        return LF(template, String(message.dropFirst(parts[0].count).dropLast(parts[1].count)))
+    }
+    return L(message)
 }

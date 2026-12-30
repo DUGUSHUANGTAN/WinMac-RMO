@@ -26,7 +26,7 @@ struct PadStatus: Equatable {
         guard count > 0 else { return L("Configure offline or connect via USB or Bluetooth. Other controllers use Wine.") }
         let grip = split ? L("Split grips") : haptics ? L("Haptics reported") : L("No haptics reported")
         let bar = light ? L("Light bar") : L("No light reported")
-        let usb = count > 1 ? L("Connect just one for USB haptics.") : L("Check wired audio in F10.")
+        let usb = count > 1 ? L("Connect just one for detailed haptics.") : L("Check pad audio in F10.")
         return LF("%@ · Adaptive triggers · Touchpad · %@. %@", grip, bar, usb)
     }
 }
@@ -41,7 +41,7 @@ struct DualSenseControls: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text("DualSense").fontWeight(.medium)
-                Text(L("Input, vibration, adaptive triggers and wired audio."))
+                Text(L("Input, vibration, adaptive triggers and controller audio."))
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
@@ -109,12 +109,12 @@ struct PadPanel: View {
                 Text(status.detail).foregroundStyle(.secondary)
                 if settings.padValue("WINMAC_HOST_PADS") == "0" {
                     Label(L("Return to Controls and turn on Game controllers."), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(warning)
                 } else if settings.padValue("WINMAC_DUALSENSE") == "1" && settings.padValue("WINMAC_DUALSENSE_FEEDBACK") == "0" {
                     Label(L("Turn on Native feedback under Advanced → Input and prompts."), systemImage: "info.circle")
                 }
                 if let problem = settings.padProblem {
-                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
                 }
             }.font(.callout).fixedSize(horizontal: false, vertical: true)
             group("Basic", settings.padBasics)
@@ -199,7 +199,7 @@ struct PadPanel: View {
                             ForEach(option.choices, id: \.0) { value, label in
                                 Text(label).tag(Optional(value))
                             }
-                        }.labelsHidden().frame(width: 225, alignment: .trailing).accessibilityLabel(option.name)
+                        }.labelsHidden().frame(width: 175).accessibilityLabel(option.name)
                             .accessibilityHint(help).disabled(reason != nil)
                     }.help(reason ?? option.id)
                 }

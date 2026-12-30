@@ -36,7 +36,7 @@ struct Controls: View {
                 }
                 if !custom.isEmpty {
                     HStack(alignment: .firstTextBaseline) {
-                        Image(systemName: "keyboard.badge.exclamationmark").foregroundStyle(.orange)
+                        Image(systemName: "keyboard.badge.exclamationmark").foregroundStyle(warning)
                         Text(custom.count == 1
                              ? L("1 key is set by you and differs from the current defaults. New defaults never replace your keys.")
                              : LF("%@ keys are set by you and differ from the current defaults. New defaults never replace your keys.", String(custom.count)))
@@ -50,9 +50,12 @@ struct Controls: View {
                             }
                     }
                 }
-                if !resetError.isEmpty { Text(resetError).foregroundStyle(.orange) }
+                if !resetError.isEmpty { Text(resetError).foregroundStyle(warning) }
                 if settings.values["WINMAC_KEYMAP"] != "legacy" {
                     Text(L("WASD drives. Use the arrows to navigate the phone and Backspace to go back."))
+                }
+                if settings.playstationLayout {
+                    Text(L("PlayStation layout: the same keys as PC, with Cross, Circle, Square, Triangle, L1/R1 and L2/R2 in the game's button prompts."))
                 }
                 Text(L("Click the game window to capture the mouse. F6 or Option + Esc releases it. Open settings with F10 or View + Menu."))
                     .foregroundStyle(.secondary)
@@ -106,7 +109,7 @@ private struct BindingEditor: View {
                 }.labelsHidden().frame(width: 175)
             } else {
                 if !map.valid(key) {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(warning)
                         .accessibilityLabel(LF("Check the binding for %@", L(label(key))))
                 }
                 TextField(L("Keys"), text: selection).textFieldStyle(.roundedBorder).frame(width: 175)
@@ -144,10 +147,10 @@ private struct BindingEditor: View {
                 }
                 Divider()
                 if let bad = map.changed.first(where: { !map.valid($0) }) {
-                    Text(LF("Check the binding for %@", L(label(bad)))).foregroundStyle(.orange)
+                    Text(LF("Check the binding for %@", L(label(bad)))).foregroundStyle(warning)
                 }
             }
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            if !error.isEmpty { Text(error).foregroundStyle(warning) }
             HStack {
                 Text(L("Changes apply on the next launch.")).foregroundStyle(.secondary)
                 Spacer()

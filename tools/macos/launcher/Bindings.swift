@@ -48,7 +48,14 @@ enum SavesFolder {
         guard p.terminationStatus != 0 else { return nil }
         let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return message.isEmpty ? LF("The saves folder could not be changed (exit %@).", String(p.terminationStatus))
-            : message.components(separatedBy: "\n").map { L($0) }.joined(separator: "\n")
+            : message.components(separatedBy: "\n").map { line in
+                let prefix = "saves folder: could not copy into "
+                if line.hasPrefix(prefix) {
+                    let paths = line.dropFirst(prefix.count).components(separatedBy: "; still using ")
+                    if paths.count == 2 { return LF("Could not copy saves to %@. Still using %@.", paths[0], paths[1]) }
+                }
+                return L(line)
+            }.joined(separator: "\n")
     }
 }
 
@@ -133,12 +140,27 @@ struct Bindings {
         return value.components(separatedBy: ",").allSatisfy { Self.keys.contains($0.trimmingCharacters(in: .whitespaces)) }
     }
 
+    // Treat CRLF as one newline and preserve each separator in mixed files.
+    private var fileLines: [String] {
+        original.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private func writeLines(_ lines: [String]) throws {
+        var endings = original.lazy.filter(\.isNewline).makeIterator()
+        let fallback = original.contains("\r\n") ? "\r\n" : "\n"
+        var output = ""
+        for (index, line) in lines.enumerated() {
+            if index > 0 { output += endings.next().map(String.init) ?? fallback }
+            output += line
+        }
+        try output.write(to: file, atomically: true, encoding: .utf8)
+    }
+
     func save() throws {
         guard changed.allSatisfy(valid) else { throw CocoaError(.fileWriteInvalidFileName) }
         guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
         // Preserve comments, tuning options and any bindings we didn't edit.
-        let newline = original.contains("\r\n") ? "\r\n" : "\n"
-        var lines = original.components(separatedBy: newline)
+        var lines = fileLines
         for key in changed {
             // A binding put back to its default is written commented out, so later defaults reach it.
             let value = values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
@@ -155,7 +177,7 @@ struct Bindings {
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
+        try writeLines(lines)
     }
 
     /// Comments out every keyboard and mouse binding in the file, so each key follows the current default.
@@ -163,11 +185,10 @@ struct Bindings {
     func resetKeys() throws {
         guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
         guard !original.isEmpty else { return }
-        let newline = original.contains("\r\n") ? "\r\n" : "\n"
-        let lines = original.components(separatedBy: newline).map { line in
+        let lines = fileLines.map { line in
             guard let key = Self.entry(line)?.0, !key.hasPrefix("pad_"), defaults[key] != nil else { return line }
             return "; " + line
         }
-        try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
+        try writeLines(lines)
     }
 }
