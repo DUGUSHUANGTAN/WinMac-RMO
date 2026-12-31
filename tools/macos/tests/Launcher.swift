@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 // swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
@@ -297,7 +298,7 @@ struct LauncherTests {
         let profile = try LaunchProfile(path: scoped.path)
         precondition(profile.isolated && stock.key != profile.key)
         // The Controls dialog must leave layout selection and Wine routing alone.
-        for layout in [nil, "pc", "xbox", "legacy"] as [String?] {
+        for layout in [nil, "pc", "playstation", "xbox", "legacy"] as [String?] {
             var controls = base
             controls.values["WINMAC_KEYMAP"] = layout
             controls.values["WINMAC_PAD_RUMBLE"] = "1"
@@ -404,6 +405,13 @@ struct LauncherTests {
         settings.extra[aspect] = "1"
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
+        // A WINMAC_APP added by hand before it was an option becomes the option, so that Off in its menu turns it off.
+        var byHand = Settings()
+        byHand.extra = ["WINMAC_APP": "1"]
+        var app = try LaunchProfile().restore(try JSONEncoder().encode(byHand))
+        precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
+        app.values["WINMAC_APP"] = "0"
+        precondition(app.environment["WINMAC_APP"] == "0")
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")
@@ -480,6 +488,15 @@ struct LauncherTests {
         controls.values["WINMAC_KEYMAP"] = "pc"
         precondition(controls.environment["WINMAC_PROMPTS"] == "playstation")
         precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
+        // PlayStation layout: PC keys for the runtime, prompts fixed to PlayStation over any saved choice.
+        controls.values["WINMAC_PROMPTS"] = "keyboard"
+        controls.values["WINMAC_KEYMAP"] = "playstation"
+        let ps = controls.process(root: repo).environment!
+        precondition(ps["WINMAC_KEYMAP"] == "pc" && ps["WINMAC_PROMPTS"] == "playstation")
+        precondition(ps["WINMAC_ONE_PAD"] == "1")
+        precondition(!controls.active.contains { $0.id == "WINMAC_PROMPTS" })
+        precondition(controls.padDisabledReason("WINMAC_PROMPTS", parent: [:])?.contains("PlayStation layout") == true)
+        precondition(controls.padDefault(PadOptions.byKey["WINMAC_PROMPTS"]!, parent: [:]) == "Default · PlayStation")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
         [[ -f ./tools/macos/winmac.sh ]] || exit 1
@@ -586,15 +603,36 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
-        // A label keeps the colons after the first one (the 16:10 choice once showed as "10, fills a MacBook screen)").
+        // A label keeps the colons after the first one (the 16:10 choice once showed as "10)").
         let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
-        precondition(wide.1 == "1728 × 1080 (16:10, fills a MacBook screen)")
-        // The 1440-line 16:10 size is a Series X size, like 2560 × 1440.
-        var sx = Settings(); precondition(!sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080"))
-        sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440"))
+        precondition(wide.1 == "1728 × 1080 (16:10)")
+        // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
+        var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
+        sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
+        // The PS5 Pro look is Series X and its switch, offered from 24 GB of memory up. Leaving it puts everything back.
+        let look = Settings.proLook
+        for offered in [true, false] {
+            Settings.proLook = offered
+            var pro = Settings()
+            pro.values["WINMAC_OUTPUT"] = "2560x1440"
+            let before = pro.environment
+            pro.values["WINMAC_CONSOLE"] = "ps5-pro"
+            precondition(pro.supportsOutput("2560x1440"))
+            precondition(pro.consoleChoices.contains { $0.0 == "ps5-pro" } == offered && pro.consoleChoices.contains { $0.0 == "series-x" })
+            precondition(pro.consoleHint.contains("not faster") == offered)
+            precondition(pro.environment["WINMAC_CONSOLE"] == "series-x" && pro.environment["WINMAC_PRO_LOOK"] == (offered ? "1" : nil))
+            pro.extra = ["WINMAC_PRO_LOOK": "0", "WINMAC_TITLE_SET": "water_quality=1"]
+            precondition(pro.environment["WINMAC_PRO_LOOK"] == "0" && pro.environment["WINMAC_TITLE_SET"] == "water_quality=1", "the player's own switches win")
+            pro.extra = [:]
+            pro.values["WINMAC_CONSOLE"] = "series-x"
+            precondition(pro.environment["WINMAC_CONSOLE"] == "series-x" && pro.environment["WINMAC_PRO_LOOK"] == nil)
+            pro.values["WINMAC_CONSOLE"] = nil
+            precondition(pro.environment == before)
+        }
+        Settings.proLook = look
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
-        precondition(percentages == (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
-        for override in ["quality", "50%", "57%", "60%", "66%"] {
+        precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
+        for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
             settings.values[renderQuality.id] = override
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")
@@ -607,31 +645,52 @@ struct LauncherTests {
         """.write(to: stub, atomically: false, encoding: .utf8)
         settings = Settings(exe: exe.path, folder: temp.path)
         settings.values["WINMAC_METALFX_FG"] = "0"
-        // This temporary checkout represents an existing installation, then a validated one.
-        let runtime = temp.appendingPathComponent("fsr runtime")
-        let bridge = repo.appendingPathComponent("target/metal-fsr4")
-        let validation = bridge.appendingPathComponent("validated-modes")
-        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
-        for part in ["x86_64-windows/winmac_metal.dll", "x86_64-unix/winmac_metal.so"] {
-            let file = bridge.appendingPathComponent(part)
-            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data([1]).write(to: file)
-        }
-        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
-        try "\(runtime.path)\n".write(to: bridge.appendingPathComponent("fsr4-root"), atomically: true, encoding: .utf8)
-        precondition(Settings.fsrRuntime(root: repo).path == runtime.path)
-        precondition(Settings.fsrModes(root: repo).isEmpty)
-        Settings.frameGeneration = true
-        let fsrLegacy = try run(settings.process(root: repo))
-        precondition(fsrLegacy == "temporal\n0\nlite\n0\n")
-        let record = "\(runtime.path)\nlite\nfull-lossy\n"
-        try record.write(to: validation, atomically: true, encoding: .utf8)
-        precondition(Settings.fsrModes(root: repo) == ["lite", "full-lossy"])
         Settings.fsrNative = true
         // Before macOS 26 there is no frame generation: its setting is neither shown nor passed on.
         Settings.frameGeneration = false
         precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
         precondition(settings.environment["WINMAC_METALFX_FG"] == nil)
+        // Use the installer's record format with disposable stand-ins, including the CLI fallback path.
+        let runtime = temp.appendingPathComponent("fsr runtime")
+        let bridge = repo.appendingPathComponent("target/metal-fsr4")
+        let record = bridge.appendingPathComponent("validated-modes")
+        try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
+        try fm.copyItem(at: URL(fileURLWithPath: "tools/macos/fsr4/validation.sh"), to: scripts.appendingPathComponent("fsr4/validation.sh"))
+        func fixture(_ dir: URL, _ arch: String, _ modes: [String]) throws {
+            let prefix = arch == "arm64" ? "aarch64" : "x86_64"
+            for part in ["\(prefix)-windows/winmac_metal.dll", "\(prefix)-unix/winmac_metal.so"] {
+                let file = dir.appendingPathComponent(part)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("mock".utf8).write(to: file)
+            }
+            for folder in ["src", "build/fsr412_native_1080", "build/fsr411_native_1080_lossy"] {
+                let path = runtime.appendingPathComponent(folder)
+                try fm.createDirectory(at: path, withIntermediateDirectories: true)
+                try Data("mock".utf8).write(to: path.appendingPathComponent(folder == "src" ? "fsr411_runtime.h" : "weights"))
+            }
+            try (runtime.path + "\n").write(to: dir.appendingPathComponent("fsr4-root"), atomically: true, encoding: .utf8)
+            let writer = Process()
+            writer.currentDirectoryURL = repo
+            writer.executableURL = URL(fileURLWithPath: "/bin/sh")
+            writer.arguments = ["-ec", """
+                . tools/macos/fsr4/validation.sh
+                fsr_header "$1" "$2" "$3"
+                root=$3
+                shift 3
+                for mode do fsr_model "$root" "$mode"; done
+                echo end
+                """, "fixture", dir.path, arch, runtime.path] + modes
+            let result = try run(writer)
+            try result.write(to: dir.appendingPathComponent("validated-modes"), atomically: true, encoding: .utf8)
+        }
+        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
+        try fixture(bridge, "x86_64", ["lite", "full-lossy"])
+        try fm.removeItem(at: record)
+        let legacyLaunch = try run(settings.process(root: repo))
+        precondition(legacyLaunch.hasPrefix("temporal\n0\nlite\n") && Settings.fsrModes(root: repo).isEmpty)
+        try fixture(bridge, "x86_64", ["lite", "full-lossy"])
+        precondition(Settings.fsrModes(root: repo) == ["lite", "full-lossy"])
+        precondition(Settings.fsrModes(root: repo, override: temp.path).isEmpty)
         let fsrOlder = try run(settings.process(root: repo))
         precondition(fsrOlder.hasPrefix("temporal\n412\nlite\n"))
         Settings.frameGeneration = true
@@ -651,14 +710,14 @@ struct LauncherTests {
         precondition(settings.environment["WINMAC_FSR4"] == nil)
         precondition(settings.environment["WINMAC_METALFX_FG"] == "0")
         precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
-        // A partial install leaves valid modes selectable and falls back for an unvalidated saved choice.
-        precondition(settings.upscalerDefault(fsrModes: ["lite"]) == "FSR 4 Lite (default)")
-        precondition(settings.upscalerDefault(fsrModes: ["full"]) == "MetalFX temporal (default)")
+        // Without the FSR 4 component the Upscaler menu names what runs.
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: false) == "MetalFX temporal (default)")
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: false).hasSuffix("(not installed)"))
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: false) == "MetalFX temporal")
         settings.values[upscaler.id] = "fsr4-full"
-        precondition(settings.upscalerHint(fsrModes: ["lite"]).hasPrefix("MetalFX temporal upscales"))
-        precondition(settings.upscalerHint(fsrModes: ["full"]) == upscaler.hint)
-        let fsrUnchecked = try run(settings.process(root: repo))
-        precondition(fsrUnchecked == "temporal\n0\nfull\n0\n")
+        precondition(settings.upscalerHint(fsrInstalled: false).hasPrefix("FSR 4 is not installed"))
+        precondition(settings.upscalerHint(fsrInstalled: true) == upscaler.hint)
         // M1 to M4 get the same default once FSR 4 is installed, and are told that it costs more there. A saved
         // choice is kept, and MetalFX temporal is still on the menu.
         precondition(!settings.upscalerChoices.contains { $0.0 == "fsr4-lite" })
@@ -666,43 +725,42 @@ struct LauncherTests {
         settings.values[upscaler.id] = nil
         precondition(settings.fsrMode == "lite" && settings.environment["WINMAC_FSR4"] == "412")
         precondition(settings.environment[upscaler.id] == "temporal" && settings.environment["WINMAC_METALFX_FG"] == "0")
-        precondition(settings.upscalerDefault(fsrModes: ["lite"]) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: false) == "MetalFX temporal (default)")
         precondition(!settings.upscalerChoices.contains { $0.0 == "fsr4-lite" })
         precondition(settings.upscalerChoices.contains { $0.0 == "temporal" })
-        precondition(settings.upscalerHint(fsrModes: ["lite"]) == upscaler.hint + Settings.fsrSlowerHint)
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: true) == "FSR 4.1.1 full model")
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: false) == "FSR 4.1.1 full model (not installed)")
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: true) == "MetalFX temporal")
+        precondition(settings.upscalerHint(fsrInstalled: true) == upscaler.hint + Settings.fsrSlowerHint)
         let fsrOlderMac = try run(settings.process(root: repo))
         precondition(fsrOlderMac == "temporal\n412\nlite\n0\n")
         settings.values[upscaler.id] = "temporal"
         precondition(settings.fsrMode == nil && settings.environment["WINMAC_FSR4"] == nil)
         Settings.fsrNative = true
-
-        settings.values[upscaler.id] = nil
-        for invalid in ["/wrong/runtime\nlite\n", record + "unknown\n", record + "lite\n", String(record.dropLast())] {
-            try invalid.write(to: validation, atomically: true, encoding: .utf8)
-            precondition(Settings.fsrModes(root: repo).isEmpty)
-            let fallback = try run(settings.process(root: repo))
-            precondition(fallback == "temporal\n0\nlite\n0\n")
-        }
-        try record.write(to: validation, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: validation.path)
-        precondition(Settings.fsrModes(root: repo).isEmpty)
-        let stale = try run(settings.process(root: repo))
-        precondition(stale == "temporal\n0\nlite\n0\n")
-        try record.write(to: validation, atomically: true, encoding: .utf8)
+        try fixture(bridge, "x86_64", ["full-lossy"])
+        precondition(Settings.fsrModes(root: repo) == ["full-lossy"])
+        precondition(settings.upscalerHint(fsrInstalled: true, available: false).contains("MetalFX temporal"))
+        precondition(settings.upscalerLabel("fsr4-full", "Full", fsrInstalled: true, available: false) == "Full (not validated)")
+        let partialLaunch = try run(Settings(exe: exe.path, folder: temp.path).process(root: repo))
+        precondition(partialLaunch.hasPrefix("temporal\n0\nlite\n"))
+        precondition(Settings.fsrRuntime(root: repo).path == runtime.path)
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
         precondition(Settings.fsrModes(root: repo).isEmpty)
-        try fm.createDirectory(at: runtime.appendingPathComponent("build"), withIntermediateDirectories: true)
-
-        // Keep the v3.2 reinstall hint and list v4.7 reduced-grid modes only once validated.
+        try fixture(bridge, "x86_64", ["lite"])
+        // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
         precondition(!Settings.fsrReducedGrid(root: repo))
-        precondition(settings.upscalerLabel("fsr4-lite-rg", "Reduced grid", fsrModes: ["lite"], reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: true, reducedGrid: false) == "FSR 4.1.1 full model")
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: false, reducedGrid: false).hasSuffix("(not installed)"))
         let grid = runtime.appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h")
         try fm.createDirectory(at: grid.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: grid)
         precondition(Settings.fsrReducedGrid(root: repo))
-        precondition(settings.upscalerLabel("fsr4-lite-rg", "Reduced grid", fsrModes: ["lite"], reducedGrid: true).hasSuffix("(unvalidated)"))
-        try (record + "lite-rg\n").write(to: validation, atomically: true, encoding: .utf8)
-        precondition(settings.upscalerLabel("fsr4-lite-rg", "Reduced grid", fsrModes: Settings.fsrModes(root: repo), reducedGrid: true) == "Reduced grid")
+        try Data("weights".utf8).write(to: runtime.appendingPathComponent("build/rg_heads_lite_normal.bin"))
+        try fixture(bridge, "x86_64", ["lite", "lite-rg"])
+        precondition(Settings.fsrModes(root: repo) == ["lite", "lite-rg"])
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
         for source in ["macos/metal-bridge.sh", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
                        "metal/frame-replay/frame-capture.h", "metal/fg-projection/projected.h",
@@ -711,7 +769,7 @@ struct LauncherTests {
             try fm.createDirectory(at: bridgeSource.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: bridgeSource)
             try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
-            precondition(!Settings.fsrModes(root: repo).isEmpty == source.hasSuffix("test-dualsense.m"))
+            precondition(Settings.fsrModes(root: repo).contains("lite") == source.hasSuffix("test-dualsense.m"))
             try fm.removeItem(at: bridgeSource)
         }
         try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
@@ -741,7 +799,7 @@ struct LauncherTests {
         precondition(settings.environment[wineRuntime.id] == nil)
         precondition(settings.environment["WINMAC_FSR4"] == "412" && settings.environment["WINMAC_FSR4_MODE"] == "lite")
         precondition(settings.environment[upscaler.id] == "temporal")
-        precondition(settings.upscalerDefault(fsrModes: ["lite"]) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
 
         settings.values[wineRuntime.id] = "arm64-fex"
         precondition(settings.arm64Translator == "fex")
@@ -754,9 +812,11 @@ struct LauncherTests {
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
         precondition(settings.runtimeLabel("arm64-fex", "Native ARM64 (FEX)", arm64Installed: true, crossArch: false) == "Native ARM64 (FEX)")
-        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("System → Native ARM64 Wine"))
+        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("Setup → Native ARM64 Wine"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: false).contains("FEX-darwin"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: true).contains("CrossArchitecture.framework"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: true, outdated: true).contains("out of date"))
+        precondition(!settings.runtimeHint(arm64Installed: false, crossArch: false, outdated: true).contains("out of date"))
 
         // Detection of installed ARM64 Wine, CrossArchitecture.framework, stale bridge, and setup process env.
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
@@ -785,6 +845,13 @@ struct LauncherTests {
             try Data().write(to: f)
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        // A Wine from before the sound fix is told by its driver; with no driver to look at, nothing is said.
+        let soundDriver = arm64Wine.appendingPathComponent("lib/wine/aarch64-unix/winecoreaudio.so")
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0".utf8).write(to: soundDriver)
+        precondition(Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0WINMAC_AUDIO_LEVEL\0".utf8).write(to: soundDriver)
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
@@ -792,20 +859,10 @@ struct LauncherTests {
         try fm.removeItem(at: bridgeSource)
 
         // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
+        let armBridge = repo.appendingPathComponent("target/metal-arm64-fsr4")
         precondition(Settings.fsrModes(root: repo, arm64: true).isEmpty)
-        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
-            let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
-            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data([1]).write(to: f)
-        }
-        precondition(Settings.fsrModes(root: repo, arm64: true).isEmpty)
-        let nativeBridge = repo.appendingPathComponent("target/metal-arm64-fsr4")
-        let nativeRuntime = temp.appendingPathComponent("native runtime")
-        try fm.createDirectory(at: nativeRuntime.appendingPathComponent("build"), withIntermediateDirectories: true)
-        try "\(nativeRuntime.path)\n".write(to: nativeBridge.appendingPathComponent("fsr4-root"), atomically: true, encoding: .utf8)
-        try "\(nativeRuntime.path)\nfull\n".write(to: nativeBridge.appendingPathComponent("validated-modes"), atomically: true, encoding: .utf8)
-        precondition(Settings.fsrModes(root: repo, arm64: true) == ["full"])
-        precondition(Settings.fsrModes(root: repo).contains("lite"))
+        try fixture(armBridge, "arm64", ["full-lossy"])
+        precondition(Settings.fsrModes(root: repo, arm64: true) == ["full-lossy"])
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
         precondition(Settings.fsrModes(root: repo, arm64: true).isEmpty)

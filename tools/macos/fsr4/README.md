@@ -22,7 +22,7 @@ outside the adapter; frame generation stays MetalFX's.
 sh tools/macos/fsr4/install.sh
 ```
 
-In WinMac.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
+In WinMac.app the same is **Setup → FSR 4 upscaler → Install FSR 4**, offered
 once WinMac itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
@@ -37,44 +37,41 @@ Rosetta and a finished `./setup.sh`. It
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
-3. runs `smoke.sh` for each mode on this Mac's GPU, with one log per mode at
-   `target/fsr4-smoke-<arch>-<mode>.log`;
-4. if a mode passed, builds the bridge with the adapter into `target/metal-fsr4`
-   (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
-   `target/metal` is not touched and needs none of this.
+3. runs `smoke.sh` at 1080p for each mode the port supports, separately
+   for each bridge architecture being installed. See
+   `target/fsr4-smoke-<architecture>-<mode>.log` for the results.
+4. builds each bridge with at least one passing mode and publishes
+   `validated-modes` beside it in `target/metal-fsr4` or
+   `target/metal-arm64-fsr4`. The regular bridge stays in place.
 
-After the bridge builds, the installer records which modes passed in
-`target/metal-fsr4/validated-modes`, alongside the runtime folder they were
-tested against. Native ARM64 uses its own checks and record under
-`target/metal-arm64-fsr4`. Each bridge only uses modes verified for its
-architecture. The installer reports ready when every mode offered by that runtime
-passes. A partial install makes only passing modes available. If all checks fail for an
-architecture, the installer still checks the other architecture when configured
-and exits with an error. A bridge build failure also stops the install. Starting
-revalidation clears the previous result and keeps the model data on disk.
+On all Apple GPU families, `ready` means every requested check passed and
+the bridges built. For a partial result the installer lists the passing modes.
+Only those modes are available in **Settings → Upscaler**. If Lite failed,
+MetalFX temporal is the default. If no mode passes for an architecture the
+installer skips that bridge and exits with an error after checking the others.
+A retry invalidates previous results before changing the graphs.
 
-### Validate an existing installation
+### Revalidate an existing installation
 
-On the first WinMac update that requires this record, existing installations
-without one use MetalFX temporal. Run **System → FSR 4 upscaler → Install FSR 4**
-(or **Reinstall**, if shown) to validate the install. From the WinMac folder
-you can run `sh tools/macos/fsr4/install.sh` instead. This uses WinMac's v4.7
-runtime by default and reuses it if already present.
+Older installs have no matching validation record. After upgrading, or if
+an update rebuilds the bridge, WinMac uses MetalFX temporal until you run
+`sh tools/macos/fsr4/install.sh` again. This also applies if a record is missing
+or damaged, or if you replace the native weights. The installer reuses the
+runtime folder. For a custom location run
+`WINMAC_FSR4_ROOT="/absolute/path/to/runtime" sh tools/macos/fsr4/install.sh`.
+For v3.2 add `WINMAC_FSR4_PORT=3.2` to that command. Only v4.7 adds the
+two reduced-grid choices to the versions installed by the script.
 
-To keep the port's v3.2 release, use
-`WINMAC_FSR4_PORT=3.2 sh tools/macos/fsr4/install.sh`. With a custom runtime
-folder, also set `WINMAC_FSR4_ROOT` to its absolute path so the installer
-validates that copy. The v3.2 release offers the original five modes. The two
-reduced-grid modes require v4.7 or a compatible newer port.
-
-Run the installer again if an update rebuilds the FSR 4 bridge, if you switch
-runtime folders, or if the record is missing, damaged, or older than the
-bridge. Launching the game does not rerun the GPU checks.
+Running the script again (or **Reinstall** in WinMac.app) is the whole move to
+v4.7: it downloads the release into WinMac's own folder above and builds the
+bridge against it. The older folder is left where it is, since it may be the
+port's app's. `WINMAC_FSR4_PORT=3.2 sh tools/macos/fsr4/install.sh` installs
+or keeps v3.2 instead, which is the way back.
 
 Keep the runtime folder where it is: the graphs name it by its full path, and
 the bridge reads its `src` and `build` at run time. The script notes the folder
 in `target/metal-fsr4/fsr4-root`, where the launchers and the updater read it;
-a `WINMAC_FSR4_ROOT` in front of a launcher still wins. No installer of the port
+a `WINMAC_FSR4_ROOT` in front of a launcher must match the validated folder. No installer of the port
 runs and no subprocess is started from the game.
 
 ## Running the game with it
@@ -84,20 +81,24 @@ WINMAC_FSR4=1 tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 `repro-native.sh` picks `target/metal-fsr4` when `WINMAC_FSR4` is `1` or `412`
-and the requested mode has a current validation record for the selected runtime
-and bridge. An unavailable mode falls back to MetalFX temporal with frame
-generation still following its usual setting. Explicit custom `BRIDGE_DIR`
-and `WINMAC_METAL_DLL` overrides still work.
+and the requested mode passed for that bridge and runtime. Frame generation keeps its usual setting: it takes
+the same depth and motion as before and FSR 4's picture, and has been played
+that way on a 24 GB M5 Pro. Without
+the bridge it says so and MetalFX temporal upscales as before. A custom
+`BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 
-WinMac.app defaults to FSR 4 Lite when that mode passed validation and to
-MetalFX temporal otherwise. **Graphics → Upscaler** offers the validated FSR 4
-modes and the MetalFX choices. M1 to M4 run FSR 4 on the port's slower kernels.
+WinMac.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is
+used once Lite passes validation. **Settings → Upscaler** lists the modes below
+and the MetalFX choices. M1 to M4 run it on the port's slower kernels, so it
+costs more GPU time there than on M5, and the launcher says so: choose MetalFX
+temporal on that menu if the frame rate matters more. If FSR 4 cannot start,
+MetalFX temporal upscales.
 
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set
 (`WINMAC_UPSCALER_MODE`; Balanced by default). The graphs are for 1920 × 1080
-output; the Lite model also gets its 2160 tier, for outputs above that (the
-Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
+output; the Lite model also gets its 2160 tier, for outputs above that (2304 × 1440
+on either console profile; the Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
 an M5 Pro, Apple family 10, at 1484 × 834 to 2560 × 1440; the full models fall
 back to MetalFX temporal there). A run that uses it logs `winmac_metal: first FSR 4 frame encoded
 <render size> -> 1920x1080`; a frame the adapter refuses logs
@@ -123,21 +124,50 @@ port's other profiles (Lite Lossy, Lossy 2) need weights it downloads
 separately and are not set up.
 
 With the v4.7 release all seven pass `smoke.sh` on that Mac (1280 × 720 to
-1920 × 1080, synthetic frames). **None of them has been run in the game with
-v4.7 yet**, on any Mac, and the simdgroup kernels of M1 to M4 have not been
-run with it at all. The reduced grid is lossy and the port calls it a beta:
+1920 × 1080, synthetic frames), and on a 24 GB M4 Pro (Apple family 9) with the
+simdgroup kernels. In the game only `full` has been run with v4.7, on that M4
+Pro at 1280 × 720 to 1920 × 1080, with no fallback and no GPU error. **The
+others have not been run in the game with v4.7 yet.** The reduced grid is lossy
+and the port calls it a beta:
 it runs the network on fewer cells than the picture has (1400 × 784 for Lite
 and 1280 × 720 for the full model at 1920 × 1080) and never skips a frame
 here. The port measured 1.75 ms a frame for it against 2.14 ms for Lite on an
 M5 at 720p to 1080p; that is its figure for its own benchmark, not one from
-the game. An install of v3.2 refuses both modes with
-`winmac_fsr4: fallback (unknown WINMAC_FSR4_MODE ...)` and MetalFX temporal
-upscales.
+the game. An install of v3.2 uses MetalFX temporal for either choice.
 
 What Lite does to the picture, from play on that Mac at Balanced: overhead
 wires stay whole while the camera moves, where MetalFX temporal breaks them
 into dashes (each 1120 × 624 frame holds well under half of a wire). It draws
 them thinner than MetalFX does.
+
+### The simdgroup kernels of M3 and M4
+
+M1 to M4 run the network on simdgroup matrices instead of MPP. With the v4.7
+release `build.sh` puts WinMac's version of those kernels
+(`tools/metal/fsr4/simd_kernels.metal`) into the bridge beside the port's file,
+and M3 and M4 (Apple family 9) run it. It differs in two ways:
+
+* A matrix block is read through two pointers a lane, one for each of the two
+  elements it owns, plus a constant offset. `simdgroup_load` works out the full
+  address again for every block.
+* The rounding after each layer (add the bias and the residual, shift, round
+  half to even, clamp to INT8) runs in float: at 1536 and above half floats are
+  one apart, so the conversion to half is the rounding. `simd_epilogue.h` proves
+  for every output column of the weights in use that all sums stay exact, and a
+  GPU self-test covers every shift in use. A pass that fails either keeps the
+  port's integer rounding.
+
+The output is the same byte for byte: every layer of every frame of the test
+sequence was compared against the port's kernels with 4.1.1 (fast, exact and
+lossy) and 4.1.2 Lite. Measured on an M4 Pro with 16 GPU cores only (Apple
+family 9), 1280 × 720 to 1920 × 1080, GPU time of one upscale: `full` 5.89 to
+5.05 ms, `full-exact` 6.41 to 5.60 ms, `lite` 3.05 to 2.81 ms, `full-lossy`
+unchanged. In the game with `full` (standing still, three runs each) a frame
+took 45.0 ms with the port's kernels and 43.6 ms with these. Families 7 and 8
+(M1, M2) have not been measured and keep the port's kernels;
+`WINMAC_FSR4_KERNELS=winmac` tries these there, `=port` runs the port's own on
+any of them. A run logs
+`FSR simd kernels: WinMac's` with the number of layers that round in float.
 
 The pikandchute crossover-v4.8 port, which `build.sh` also recognises, and a
 Series X route to this path are not set up here.
@@ -206,8 +236,9 @@ initializes the destination to NaNs before each dispatch.
 With the port's v3.2 release, the first five modes also pass it on an Apple M3
 Max with the simdgroup kernels.
 There, 1120×624 to 1920×1080 took 2.1 ms of GPU time a frame with Lite and 3.9
-to 4.3 ms with the full models, against 0.4 ms for MetalFX temporal. M1, M2 and
-M4 have not been run; expect more on chips with fewer GPU cores.
+to 4.3 ms with the full models, against 0.4 ms for MetalFX temporal. With the
+v4.7 release all seven modes pass it on an M4 Pro with WinMac's simdgroup
+kernels. M1 and M2 have not been run; expect more on chips with fewer GPU cores.
 Deliberately invalid requests log fallback messages. A successful run ends in
 `PASS`. The functional test establishes neither in-game routing nor a speedup.
 
